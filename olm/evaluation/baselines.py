@@ -46,6 +46,10 @@ def fit_ar1_bundle(bundle) -> dict[str, tuple[np.ndarray, np.ndarray]]:
             continue
         contiguous = (ts[1:] - ts[:-1]) == np.timedelta64(minutes, 'm')
         mask = contiguous & (ts[1:] < train_end)
+        if bundle.meta.get('train_filter') == 'weekday_only':
+            weekday_prev = pd.to_datetime(ts[:-1], utc=True).day_of_week < 5
+            weekday_next = pd.to_datetime(ts[1:], utc=True).day_of_week < 5
+            mask &= weekday_prev & weekday_next
         if int(mask.sum()) < 2:
             continue
         fitted[name] = fit_ar1_pairs(arrays.coords[:-1][mask], arrays.coords[1:][mask])

@@ -254,11 +254,23 @@ def cmd_train(args) -> int:
         config.model.use_context = False
     if args.no_day_balance:
         config.training.day_balance = False
+    if args.weekday_only:
+        config.training.weekday_only = True
+    if args.eval_batch_size is not None:
+        config.training.eval_batch_size = int(args.eval_batch_size)
+    if args.checkpoint_every_steps is not None:
+        config.training.checkpoint_every_steps = int(args.checkpoint_every_steps)
     if args.device:
         config.training.device = args.device
     frames, info = load_market_frames(config, source=args.source)
     _training_gate(info.get('source', ''), info)
     bundle, manifest = prepare_datasets(config, source=args.source, validate=not args.skip_validation)
+    if config.training.weekday_only:
+        before = len(bundle.train)
+        bundle.train = bundle.train.select_weekdays()
+        bundle.meta['train_all'] = int(before)
+        bundle.meta['train'] = len(bundle.train)
+        bundle.meta['train_filter'] = 'weekday_only'
     tracker = ExperimentTracker(config.training.run_dir)
     run_dir = tracker.start_run(args.run_name, params={'config': config.to_dict(), 'source': manifest['source']})
     trainer = Trainer(config=config, bundle=bundle, run_name=run_dir.name)
@@ -513,6 +525,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--num-workers', type=int, default=None, help='DataLoader worker processes')
     p.add_argument('--parent-teacher-forcing', type=float, default=None, help='probability of feeding the actual parent to the child decoder (1.0 = full teacher forcing)')
     p.add_argument('--no-day-balance', action='store_true', help='disable inverse-weekday training sampler')
+    p.add_argument('--weekday-only', action='store_true', help='train only on Monday-Friday UTC targets; validation/test are unchanged')
+    p.add_argument('--eval-batch-size', type=int, default=None, help='validation/test batch size')
+    p.add_argument('--checkpoint-every-steps', type=int, default=None, help='overwrite the latest checkpoint every N optimizer steps')
     p.add_argument('--skip-validation', action='store_true'); p.add_argument('--json', action='store_true')
     p.set_defaults(func=cmd_train)
 

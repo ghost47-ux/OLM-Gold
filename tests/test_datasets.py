@@ -39,6 +39,19 @@ def test_each_child_window_is_contiguous_and_parent_aligned(tiny_config, synthet
         assert np.array_equal(child_ts, expected)
         assert np.array_equal(m15.ts[split.targets['p15']], target)
 
+def test_weekday_only_subset_removes_weekends_without_reordering(tiny_config, synthetic_frames):
+    bundle = build_datasets(tiny_config, synthetic_frames, TemporalFeatures(tiny_config.temporal))
+    weekday = bundle.train.select_weekdays()
+    ts = weekday.targets['target_ts'].astype('datetime64[s]')
+    dow = (ts.astype('datetime64[D]').astype(np.int64) + 3) % 7
+    assert len(weekday) <= len(bundle.train)
+    assert (dow < 5).all()
+    assert len(weekday) == int((dow < 5).sum())
+    # Target timestamps remain sorted and are a subset of the original split.
+    assert np.all(np.diff(weekday.targets['target_ts']) >= 0)
+    assert np.isin(weekday.targets['target_ts'], bundle.train.targets['target_ts']).all()
+
+
 def test_context_shapes_follow_config(tiny_config, synthetic_frames):
     bundle = build_datasets(tiny_config, synthetic_frames, TemporalFeatures(tiny_config.temporal))
     item = bundle.train[0]

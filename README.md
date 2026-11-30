@@ -1,33 +1,63 @@
 # OLM-Gold
 
-OLM-Gold is a CPU-trainable, autoregressive probabilistic foundation model for **XAU/USD** OHLC candles. It learns the joint distribution of a 15-minute parent candle and its exactly three 5-minute children, conditioned on multi-resolution history, the clock and optional event features.
+OLM-Gold is a CPU-trainable, autoregressive probabilistic model for **XAU/USD OHLC candles**. The current research model is an independent multi-timeframe learner: one shared causal Transformer backbone and two separate prediction heads for M5 and M15. The heads share representations but have independent targets, teacher-forcing sequences, distributions and losses.
 
-> **Research software, not a trading system.** It does not place orders, size positions, or claim an economic edge. Probabilistic forecasts are research output, not investment advice. The bundled demonstration dataset is **synthetic** and is never presented as market history. A real 2024-2026 Twelve Data backfill is staged locally; no real-data optimization has been authorized (`TD_MODEL_TRAINING_APPROVED=false`).
+> **Research software, not a trading system.** It does not place orders, size positions, or claim an economic edge. Probabilistic forecasts are research output, not investment advice. The bundled synthetic fixture is explicitly synthetic and must never be presented as market history.
 
-## The hierarchy contract
+## Current model contract
 
-Every parent is one aligned 15-minute window and exactly three 5-minute children. For every generated or observed parent:
+For each task `r` in `{M5, M15}` the model learns
 
 ```
-parent.open  = child[0].open
-parent.high  = max(child.high)
-parent.low   = min(child.low)
-parent.close = child[2].close
+p(x_{t+1} | x_{<=t}, H1_{<=t}, H4_{<=t}, clock_t)
 ```
 
-Dataset construction rejects any candidate whose M5 children do not reconstruct the M15 parent bit-for-bit (`np.allclose`, 1e-10). Generation samples a parent and then three children; a documented final **coherence projection** clamps children into the sampled parent range and aligns open/close/extremes, so returned scenarios satisfy the contract exactly. The raw (pre-projection) gap is logged as a diagnostic so the projection cannot hide model error.
+where `x` is that task's own candle stream and the H1/H4 context is frozen at the **first input candle** of the sequence. The M5 head never receives an M15 target or a future M15 parent, and the M15 head never receives M5 children. There is no parent/child aggregation loss in the current objective.
+
+Training uses one shared backbone and two independent mixture-density heads:
+
+```
+L_total = 0.5 * L_M5 + 0.5 * L_M15
+```
+
+Each task term is normalized by its valid target count and includes a 0.10-weight exact CRPS auxiliary. Both losses backpropagate through the same parameters and are applied by one AdamW optimizer step. M5 and M15 are separate historical streams, not separate models, and every parallel task batch improves the same shared OLM.
+
+## Correct teacher forcing
+
+For a window of `W` actual candles, the input at position `j` predicts actual candle `j+1`:
+
+```
+actual C1, C2, C3, C4  ->  predict C5
+actual C2, C3, C4, C5  ->  predict C6   (the teacher forces C5)
+```
+
+In tensor terms, `target[j] == x[j+1]` for every in-window position. The final target is the candle immediately after the window. The earlier hierarchy experiment instead supplied a completed future M15 parent to its M5 child decoder; that design is retained only as historical research and is **not** the current architecture.
+
+## Candle representation
+
+For previous close `PC` and candle `(O, H, L, C)`:
+
+```
+g = ln(O / PC)
+b = ln(C / O)
+u = ln(H / max(O, C))
+d = ln(min(O, C) / L)
+```
+
+`u` and `d` are non-negative; they are mapped to unconstrained coordinates with an inverse-softplus. The mapping is invertible and the wick Jacobian is available for candle-space likelihood diagnostics. Each resolution is standardized with a normalizer fitted **only** on its own training split.
 
 ## What is implemented
 
-- Twelve Data ingestion for `XAU/USD` (`Commodity Aggregate`, UTC) with seven-key discovery, per-account budgets, redacted logging, resumable raw partitions, staged rebuilds and usage reports.
-- Four authorization gates (pooling, training, retention, commercial use), all closed by default. A network-free `download-history --dry-run` plan needs no gate and makes no request.
-- Invertible candle encoding with a wick softplus, K-component 4-D Gaussian mixtures (Cholesky parameterised), and a Jacobian-corrected candle-space likelihood.
-- Causal pre-LN Transformer over M5 history, shared causal context encoders for M15/H1/H4, learned timeframe and sinusoidal position embeddings, 14 clock/session features.
-- M15 parent head, sequential M5 child decoder trained with teacher forcing, and three multi-task losses: parent NLL, child NLL, child-aggregate reconstruction and parent/child consistency.
-- Chronological train/validation/test splits with an embargo, training-only normalizer, complete checkpoints, resume, early stopping, batch-level and epoch-level JSONL metrics, a persistent status file and dependency-free SVG learning curves.
-- Point, probabilistic and calibration metrics (MAE, model-space NLL, CRPS, 50/90% coverage, aggregation error), free-running multi-step evaluation, sequential time-block stability reports, baselines.
-- FastAPI service (`/health`, `/v1/model`, `/v1/forecast`, `/v1/actual`, `/v1/predictions/{id}`), append-only forecast log, PSI/KS drift checks, experiment tracker and champion/challenger registry.
-- 59 offline tests covering encoding, aggregation, validation, provider parsing, credentials, splits, point-in-time context, child-window alignment, teacher-forcing dependency, AR(1) fitting, model shapes, losses, training, inference, API and monitoring.
+- `olm/multitask/`: the current model, dataset, trainer, evaluation and CLI.
+- One shared pre-LN causal Transformer, timeframe embedding, static point-in-time H1/H4 context tokens, task adapters and independent M5/M15 mixture heads.
+- Gaussian and multivariate Student-t mixture heads with Cholesky covariance, four components, a positive scale floor and a diagnostic cap on Student-t sampling tails.
+- One optimizer, one scheduler, combined multi-task backward pass, gradient-conflict probes, per-task head gradients, raw/clipped gradient logging.
+- Chronological splits with a 60-minute embargo, weekday-only primary training/validation and a sealed test partition.
+- Validation-only one-step teacher forcing. No free-running rollout training and no scheduled sampling in the current experiment.
+- Persistence and AR(1) baselines on matching timestamps; predictive-mean MAE is the predeclared point headline.
+- JSONL batch, epoch and validation logs; persistent status; dependency-free SVG learning curves; resumable checkpoints.
+- CPU batch-size benchmark (16/32/64) and a validation-only covariance calibration utility.
+- Legacy hierarchy modules, reports and checkpoints remain in the repository for audit history; they are not the current model.
 
 ## Quick start (Windows, CPU)
 
@@ -36,90 +66,100 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-
 .\.venv\Scripts\python.exe -m olm verify-environment --json
 ```
 
-Generate a labeled synthetic fixture, prepare tensors, train and evaluate:
+Prepare and inspect the current multi-task data view:
 
 ```powershell
-.\.venv\Scripts\python.exe -m olm prepare-datasets --source synthetic --synthetic-days 90 --data-root artifacts/synth90 --json
-.\.venv\Scripts\python.exe -m olm train --source synthetic --data-root artifacts/synth90 --epochs 12 --batch-size 64 --run-name synth90 --json
-.\.venv\Scripts\python.exe -m olm evaluate --source synthetic --data-root artifacts/synth90 --checkpoint artifacts/checkpoints/<run>_best.pt --split test --samples 64 --folds 4 --report artifacts/reports/eval_synth90.md --json
-.\.venv\Scripts\python.exe -m olm forecast --source synthetic --data-root artifacts/synth90 --checkpoint artifacts/checkpoints/<run>_best.pt --scenarios 32 --seed 1 --out artifacts/reports/forecast_synth90.json
+$env:PYTHONPATH = "."
+.\.venv\Scripts\python.exe -m olm.multitask.cli prepare --data-root data --out-root artifacts/multitask_dense --train-stride 8
 ```
 
-`artifacts/synth90` contains generated data. It is not a price history and must not be used to justify a market claim.
-
-## Real data path
-
-1. Copy `.env.example` to `.env` and add **your own rotated** keys as `TWELVE_DATA_API_KEY_1..7`.
-2. Never commit `.env`; it is git-ignored. Keys are never printed by the CLI, and log redaction masks provider secrets.
-3. Inspect the plan without spending API credits:
+Train the current model from a fresh initialization:
 
 ```powershell
-.\.venv\Scripts\python.exe -m olm download-history --dry-run --start 2024-01-01 --end 2026-12-31 --intervals 1min 5min 15min 1h 4h --concurrency 4 --json
+.\.venv\Scripts\python.exe -m olm.multitask.cli train `
+  --data-root data --out-root artifacts/multitask_dense --run-name dense_seed7 `
+  --train-stride 8 --epochs 8 --family gaussian --covariance full `
+  --min-scale 0.05 --lr 0.0001 --warmup-steps 300 --min-lr-ratio 0.05 --grad-clip 50 `
+  --batch-size 32 --m15-batch-size 21 --eval-batch-size 128 --eval-samples 128 `
+  --crps-weight 0.10 --log-every 20 --diag-every 50 --checkpoint-every-steps 165 `
+  --threads 4 --seed 7
 ```
 
-The planner splits each interval into <=5,000-record windows (234 requests for 1-minute data over 2024-2026, 47 for M5) and reports the exact count before any network call.
-
-4. Enable `TD_DATA_RETENTION_APPROVED=true` only after written permission to retain the data. Then run the same command without `--dry-run`.
-5. Enable `TD_MODEL_TRAINING_APPROVED=true` only after written permission to train on the data. The training command refuses provider-sourced data otherwise.
-6. `TD_MULTI_ACCOUNT_POOL_AUTHORIZED` and `TD_COMMERCIAL_USE_APPROVED` remain separate, explicit decisions.
-
-See [docs/DATA_LICENSE_AND_PROVIDER_NOTES.md](docs/DATA_LICENSE_AND_PROVIDER_NOTES.md) before ingesting anything.
-
-## Data preparation and leakage controls
-
-- Splits are chronological: 70% train, 15% validation, 15% test, with a 60-minute embargo. The split boundary is computed from the candidate timestamp universe before the child-timestamp validity filter, so correcting malformed child windows cannot move the frozen test period. Timestamps never cross splits.
-- The normalizer is fit **only** on M5 rows before the training cutoff, then applied to every resolution.
-- Samples need full M5/M15/H1/H4 context before the target, so the first usable part of the sample is discarded rather than padded.
-- H1/H4 context is selected from the last bar that has **closed at or before the target start**. The earlier implementation selected the bar containing the target, which leaked future prices; `leakage_check` now asserts zero leaking context bars in every split.
-- Market closures stay as timestamp gaps. Aggregation never fills missing candles; incomplete buckets are dropped. The provider feed expands to full Saturday/Sunday sessions from 2025-04-26; those bars are retained, not deleted or synthesised. Training optionally uses inverse-weekday sampling (`day_balance: true`) because weekends are 8.2% of train but 28.4% of validation/test.
-- Teacher-forced one-step metrics and free-running three-child scenarios are reported separately; falling training loss alone is not evidence of forecast skill. Persistence uses the last observed close; AR(1) is fitted only on contiguous training-split pairs.
-
-## CLI
-
-| Command | Purpose |
-| --- | --- |
-| `verify-environment` | Python, package, CPU/RAM and device report. |
-| `verify-provider` | Masked credential discovery plus a cheap symbol/instrument/sample probe. |
-| `inspect-data` / `validate-data` | Schema, gaps, OHLC validity and hierarchy checks. |
-| `download-history` | Gated, resumable Twelve Data retrieval; `--dry-run` is network-free. |
-| `prepare-datasets` | Build aligned arrays, splits, normalizer and manifest. |
-| `train` | Teacher-forced training with checkpoints, early stopping and per-batch/per-epoch observability. |
-| `evaluate` | Test/validation metrics, free-running quality, optional `--folds` stability blocks. |
-| `benchmark` | CPU parameter count and samples/second; `--no-update` measures backward without an optimizer step. |
-| `forecast` | Sample parent + three children, log the result, optionally write JSON. |
-| `serve` | Run the FastAPI service. |
-| `usage` | Per-account request/error/cooldown report. |
-| `monitor` | Print the latest run's status, last epoch and last batch. |
-| `experiment` | List runs, show a run, promote a challenger under fixed criteria. |
-
-All commands accept repeatable `--config`, `--data-root` and most support `--json`.
-
-## API
+Evaluate validation only (the test split is deliberately sealed):
 
 ```powershell
-.\.venv\Scripts\python.exe -m olm serve --checkpoint artifacts/checkpoints/<run>_best.pt --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -m olm.multitask.cli evaluate `
+  --data-root data --checkpoint artifacts/multitask_dense/runs/.../checkpoints/best.pt `
+  --split val --partition calibration_assess --eval-samples 256
 ```
 
-`POST /v1/forecast` takes at least 1000 aligned M5 candles (the default model needs 192 M5 bars plus enough history for 16 H4 bars) and returns scenarios plus a `forecast_id`. `POST /v1/actual` accepts exactly the three realized M5 children and scores the scenario-ensemble mean against their aggregate parent. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for payloads and failure modes.
+Apply the frozen validation calibration when evaluating that checkpoint:
 
-## Layout
+```powershell
+.\.venv\Scripts\python.exe -m olm.multitask.cli evaluate `
+  --data-root data --checkpoint artifacts/multitask_dense/runs/.../checkpoints/best.pt `
+  --split val --partition calibration_assess --eval-samples 256 `
+  --calibration artifacts/multitask_dense/runs/.../calibration.json
+```
+
+Fit validation-only per-coordinate covariance factors on calibration_fit (no test data):
+
+```powershell
+.\.venv\Scripts\python.exe -m olm.multitask.calibration `
+  --checkpoint artifacts/multitask_dense/runs/.../checkpoints/best.pt `
+  --out artifacts/multitask_dense/runs/.../calibration.json --eval-samples 256 --threads 4
+```
+
+Benchmark CPU batch sizes:
+
+```powershell
+.\.venv\Scripts\python.exe -m olm.multitask.benchmark --threads 2 --repeats 3
+```
+
+The benchmark and training commands write their measured evidence to `artifacts/multitask_dense/`. Numbers in this README are only a guide; always read the generated JSONL/JSON for a specific run.
+
+## Data and leakage controls
+
+- Frozen chronological boundaries from `data/manifests/prepared_XAU_USD.json`: train ends `2026-03-18T01:45:00Z`; validation ends `2026-07-22T18:45:00Z`; 60-minute embargo.
+- Raw staged rows after the frozen boundaries: **M5 172,304 train / 36,465 validation / 36,465 test**; **M15 57,791 / 12,156 / 12,155**. Weekday rows are **M5 157,647 / 26,112 / 26,097** and **M15 52,707 / 8,704 / 8,699**.
+- The dense target view, audited in `artifacts/multitask_dense/data_audit.json`, has **M5 5,250 train blocks / 156,710 targets**, **817 / 26,112 validation**, **816 / 26,097 test**; **M15 3,430 / 52,394**, **545 / 8,704**, **545 / 8,699**. Duplicate targets: **0**. Train coverage is **99.406% / 99.408%**; the only exclusions are **936 M5 / 312 M15** targets lacking enough historical context. Validation and test coverage are **100%**.
+- Weekday-only primary training and validation. Weekend raw rows are retained; no Friday-to-Monday fill, no invented candles, no synthetic bridge. The weekend open is not modelled yet.
+- Dense blocks use the exact shift `inputs a:a+L-1 -> targets a+1:a+L`; every eligible weekday target contributes once per epoch. H1/H4 context is selected at the block's first input timestamp.
+- Normalizers are fitted only on training rows. Validation is split into disjoint chronological `selection`, `calibration_fit` and `calibration_assess` target sets (M5 **13,055 / 7,840 / 5,217**; M15 **4,341 / 2,624 / 1,739**; target overlap **0**). The test partition is sealed.
+
+## Current evidence
+
+These are development results, not a claim of market skill. The current model is one shared backbone with independent M5 and M15 heads, **747,896 parameters**. The predeclared primary run is seed 7, 8 epochs, 1,320 steps, batch 32 (M5) / 21 (M15), LR `1e-4` with 300 warmup steps, cosine decay to 5%, gradient clip 50, `crps_weight=0.10`, full covariance.
+
+- Selection (mean validation NLL, 128 samples): M5 **11.087**, M15 **9.015**, mean **10.051**. The same checkpoint on the disjoint assessment blocks: M5 MAE **1.635** vs persistence **1.707** and AR(1) **1.646**; M15 MAE **2.690** vs persistence **2.910** and AR(1) **2.736**. Exact encoded CRPS: M5 **0.511**, M15 **0.443**.
+- Paired moving-block bootstrap (400 resamples) on those assessment blocks: M5 minus persistence **-0.0718** (95% CI **-0.0765, -0.0673**), minus AR(1) **-0.0108** (**-0.0140, -0.0078**); M15 minus persistence **-0.2202** (**-0.2358, -0.2064**), minus AR(1) **-0.0463** (**-0.0571, -0.0364**). The intervals exclude zero on these blocks, but the point margins are small and this is not an economic-skill claim. Energy score is **2.497 / 4.199**; log-price variogram score is **4.31e-6 / 1.13e-5** (lower is better).
+- Calibration is fitted on `calibration_fit` only and assessed on `calibration_assess` only. Mean-preserving covariance factors are M5 `[2.3, 0.7, 0.7, 0.9]` and M15 `[2.0, 0.8, 0.8, 1.0]`. Assessment NLL improves from **12.341 to 12.054** (M5) and **10.167 to 9.652** (M15); exact CRPS from **0.517 to 0.511** and **0.447 to 0.443**. Coverage@90 goes from **0.849 to 0.902** (M5) and **0.851 to 0.901** (M15); joint 90% coverage is **0.723 / 0.719**, not a 90% joint region. Close coverage remains weak: M5 close **0.819**, M15 close **0.859**. Coverage@50 is **0.517 / 0.494**.
+- Sample-based CRPS is tail-sensitive and is not used for selection: on the raw selection set it averages **2.592 / 2.769**, while exact encoded CRPS is **0.502 / 0.463**. The exact coordinate-wise mixture CRPS is the reported probabilistic score; sample tails are retained as a diagnostic.
+- Replication seed 11 (same architecture/data, fresh initialization): selection mean NLL **9.735** (M5 **10.475**, M15 **8.996**), calibrated assessment mean NLL **10.252**; M5/M15 MAE **1.642 / 2.680**, exact encoded CRPS **0.504 / 0.444**. Seed variance is real, especially in M5; the primary seed was not swapped after seeing this.
+- Controlled epoch-4 ablations: full covariance + CRPS gives mean NLL **10.138**; diagonal covariance **10.153**; NLL-only **10.250**. At the same budget, exact encoded CRPS is **0.502/0.465** (full+CRPS), **0.505/0.466** (diagonal), **0.504/0.467** (NLL-only). Full covariance and the CRPS term are retained, but the differences are small; this is not evidence of a large effect.
+- Gradient diagnostics for the primary run: mean raw norm **5.66**, max **181.72**; **5 / 1,320** steps reached the clip threshold (**0.379%**), so clipping is occasional safety rather than the training mechanism. Mean shared-task cosine is **0.009**. Component weights still concentrate (max weight about **0.80**, entropy about **0.90-1.00**), and some full covariances remain ill-conditioned (max condition number about **53**). These are open limitations, not fixed.
+- Tests: **80 passed** in the full offline suite; the 19-test multitask suite covers leakage, causal masking, exact one-candle shift, dense coverage/duplicates, probability normalization, CRPS, reconstruction, gradients, calibration disjointness and checkpoint config.
+- Frozen evidence is collected in `artifacts/multitask_dense/final_summary.json` by `scripts/collect_final.py`. Primary checkpoint SHA256 `56A350E40E95860A9F04560FCD3DB3DE96B11FA24CBA8B1DA99A65DAAAF5D528`; replication checkpoint SHA256 `51FC22212F152D54EE1DD9E8E651E30E274DD08E82BD6E8FC904BCFE78305C9D`.
+
+## Repository layout
 
 ```
 olm/
-  data/          ingestion, credentials, encoding, validation, aggregation, datasets
-  models/        candle/timeframe/temporal encoders, Transformer, mixture heads, decoder
-  training/      losses, scheduler, checkpoints, trainer
-  evaluation/    metrics, free-running, blocks, baselines, reports
-  inference/     forecaster, FastAPI
-  monitoring/    prediction log, drift
-  experiments/   run tracker, champion registry
-configs/         data, model, training, temporal, inference
-tests/           offline test suite
-docs/            design, research decisions, data dictionary, guides, notes
+  multitask/       current independent M5/M15 model, data, trainer, evaluation, CLI
+  data/            ingestion, encoding, validation, aggregation, splits, normalizers
+  models/          shared candle/timeframe/temporal encoders, Transformer, probability heads
+  training/        legacy trainer plus reusable scheduler/checkpoint helpers
+  evaluation/      legacy metrics, baselines, blocks, reports
+  inference/       legacy API and forecaster (not part of the current experiment)
+  monitoring/      prediction logging and drift checks
+  experiments/     run tracking and champion registry
+configs/           legacy YAML configuration
+tests/             offline tests, including independent-head leakage tests
+docs/              architecture, decisions, audit, data dictionary, experiment log
+artifacts/         checkpoints, reports, current and historical runs
 ```
 
 ## Documentation
@@ -128,18 +168,19 @@ docs/            design, research decisions, data dictionary, guides, notes
 - [Research decisions](docs/RESEARCH_DECISIONS.md)
 - [Data dictionary](docs/DATA_DICTIONARY.md)
 - [Training guide](docs/TRAINING_GUIDE.md)
-- [CPU optimization](docs/CPU_OPTIMIZATION.md)
-- [Data license and provider notes](docs/DATA_LICENSE_AND_PROVIDER_NOTES.md)
 - [Experiment log](docs/EXPERIMENT_LOG.md)
 - [Audit report](docs/AUDIT_REPORT.md)
+- [Final report](FINAL_REPORT.md)
+- [Data license and provider notes](docs/DATA_LICENSE_AND_PROVIDER_NOTES.md)
 
 ## Known limitations
 
-- The current demonstration checkpoint is trained on **synthetic** data for one epoch; its metrics show an underfit model, not that it forecasts gold. The earlier 12-epoch synthetic checkpoint is invalid for evaluation because it was trained with H1/H4 lookahead.
-- The 2024-2026 Twelve Data backfill **has** been run and staged locally (five accounts, 439 windows, zero failures). No real-data optimization has been run: `TD_MODEL_TRAINING_APPROVED` is still `false`. See [the experiment log](docs/EXPERIMENT_LOG.md) and [the audit](docs/AUDIT_REPORT.md).
-- No live brokerage integration, execution, position sizing or P&L claims.
-- Twelve Data plans, symbol coverage and rate limits vary by account; verify entitlements before relying on the ingestion path.
-- The coherence projection enforces the OHLC hierarchy after sampling. It improves internal consistency but can mask raw parent/child disagreement; the raw gap is always reported.
-- The train/validation/test weekend share is uneven (about 8.2% / 28.4% / 28.4%) because the provider feed expanded to full weekends in April 2025. Day-balanced sampling reduces the training imbalance but does not erase the covariate shift.
-- 26 malformed child windows were rejected because their M5 timestamps were not exactly `target + 0/5/10 minutes`. They are not silently repaired, and the frozen 12,154-sample test partition is unchanged.
-- CPU training is practical for research-scale runs but not for large-scale pretraining. See the measured throughput in the experiment log.
+- The model is a research prototype. It is not yet a validated forecaster, and no free-running generative claim is made.
+- The current validation MAE is only modestly better than persistence/AR(1). The paired assessment intervals exclude zero, but the margins are small (M5 is only about 0.011 better than AR(1)); this is not proof of useful economic forecast skill.
+- Aggregate coverage@90 is calibrated to about **0.90**, but the intersection of the four marginal intervals is only about **0.72**. Per-coordinate close coverage remains about **0.82-0.86**, and coverage@50 is about **0.49-0.52**. Do not call the joint region calibrated.
+- Calibration is a mean-preserving covariance rescaling fitted on one disjoint validation block and assessed on another; it is not a guarantee under regime shift. The affine location-scaling variant was rejected because it degraded assessment NLL without improving coverage.
+- Sample-based CRPS is unstable because rare far mixture components produce heavy-tailed draws; exact encoded CRPS is the primary score, and the sample mean is reported only as a diagnostic.
+- Seed 11 was better than the primary seed on selection NLL and calibrated assessment, especially for M5. Seed variance is a real limitation; the primary run was not reselected after the replication.
+- The legacy hierarchy checkpoint is invalid for clean independent M5 skill because it conditioned the M5 child decoder on a completed future M15 parent. It is retained only as a negative result.
+- CPU training is practical at this scale but not for large-scale pretraining. Weekend distribution shift, weekend-open prediction and component collapse remain open research issues.
+- Provider entitlements, rate limits and written permissions still control whether real-data training is allowed. The training CLI enforces the authorization gate.

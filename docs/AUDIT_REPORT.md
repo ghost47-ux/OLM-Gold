@@ -1,124 +1,115 @@
-# Independent audit report
+# Audit Report
 
-Date: 2026-11-26 (updated after the real backfill and dataset audit). Scope: `C:\Users\Monarch Group\Contacts\OLM-Gold`. The audit was run on CPU against the code in this repository, not against marketing claims.
+Scope: the current dense independent-head OLM, not the legacy hierarchy. All numbers below come from real XAU/USD data on the frozen splits. The test partition has not been read for model metrics.
 
-## Verdict in one line
+## Verdict
 
-**YES**, a genuine, independently trainable PyTorch network remains when the data, API and dashboard layers are removed. **NO**, the repository is not yet a validated forecaster: the original 12-epoch checkpoint is invalid because of H1/H4 lookahead, and the corrected one-epoch smoke model is much worse than persistence.
+The implementation now meets the structural contract: one shared causal Transformer, one optimizer, two timeframe-specific heads, dense shifted next-candle targets, teacher forcing only, disjoint validation roles, and a sealed test split. The statistical result is modest: calibrated marginal 90% coverage is about 0.90, but per-coordinate close coverage and joint coverage are weak; MAE edges over persistence/AR(1) are small.
 
-## Status table
+## 1. Architecture and leakage
 
-| # | Audit question | Status after remediation |
-| --- | --- | --- |
-| 1 | Is there a real trainable PyTorch model? | **PASS** |
-| 2 | Does backpropagation and the optimizer actually change parameters? | **PASS** |
-| 3 | Are forecasts genuinely probabilistic and calibrated? | **PARTIAL** (real mixtures; calibration fails) |
-| 4 | Is the M15 -> exactly 3xM5 hierarchy enforced? | **PASS** |
-| 5 | Is future information excluded from every context? | **PASS** after fixing a critical leak |
-| 6 | Is ingestion parallel, resumable, account-aware and gated? | **PASS** for the completed backfill; credentials still need rotation |
-| 7 | Are splits chronological and checkpoints portable/resumable? | **PASS** |
-| 8 | Are baseline and walk-forward comparisons implemented? | **PARTIAL**: persistence and AR(1) wired; no retrained walk-forward |
-| 9 | Do inference, scenarios, API and projection work? | **PASS** mechanically; quality **FAIL** |
-| 10 | Is it ready to start a real-data training run? | **PARTIAL** (data staged; training authorization still false) |
+- One model, one shared backbone, independent M5 and M15 adapters/heads.
+- No parent M15 future supplied to M5; no cross-head future conditioning; no consistency loss; no separate models.
+- Causal mask test passes; target never enters the forward pass; each task loss updates its own head and the shared trunk; cross-head gradients are zero.
+- Targets are exactly one candle after inputs: inputs a:a+L-1 -> targets a+1:a+L. The final block is padded/masked, never filled with invented candles.
+- H1/H4 context is selected at the block's first input timestamp and frozen for the block.
+- Sealed test: no evaluation, calibration or selection reads it.
 
-## Evidence by question
+## 2. Data and coverage
 
-### 1. Genuine model - PASS
+Frozen boundaries: train ends 2026-03-18T01:45:00Z, validation ends 2026-07-22T18:45:00Z, 60-minute embargo.
 
-`olm/models/olm.py` defines `OLMModel`, `CandleEncoder`, `TemporalEncoder`, `TimeframeEncoder`, `CausalTransformer`, `ParentHead`, `ChildDecoder` and an optional X-Factor latent. `olm/models/transformer.py` contains a real causal masked pre-LN transformer block. The default model has **1,493,752 parameters** and 136 state tensors. `tests/test_model.py` checks the forward path, the causal mask, the mixture density, the candle Jacobian, gradient flow and teacher-forcing dependency.
+Raw rows: M5 172,304 / 36,465 / 36,465; M15 57,791 / 12,156 / 12,155. Weekday: M5 157,647 / 26,112 / 26,097; M15 52,707 / 8,704 / 8,699.
 
-The architecture does not call an external model or an LLM. Removing `olm/data/providers`, `olm/inference/api.py` and `olm/monitoring` leaves a network that accepts tensors and trains from `olm/training/trainer.py`.
+Dense audit:
 
-### 2. Optimization - PASS
+| Task | Train blocks / targets | Val | Test | Duplicates | Train coverage |
+|---|---|---|---|---|---|
+| M5 | 5,250 / 156,710 | 817 / 26,112 | 816 / 26,097 | 0 | 99.406% |
+| M15 | 3,430 / 52,394 | 545 / 8,704 | 545 / 8,699 | 0 | 99.408% |
 
-`olm/training/trainer.py` calls `zero_grad`, `backward` and `optimizer.step` on every batch. On a fixed batch, 15 AdamW steps reduced total loss from **13.1657** to **2.3794**; the maximum parameter delta was **0.1471**; **76/76** trainable gradient tensors were non-zero. This proves the graph is connected and trainable. It does not prove generalization.
+The only training exclusions are 936 M5 / 312 M15 targets lacking enough historical context. Validation and test coverage are 100%. Weekend raw rows are preserved; the primary model does not train on them and does not fabricate a Monday bridge. Weekend-open prediction is not implemented.
 
-A 12-step CLI run on `artifacts/audit_smoke` produced a checkpoint and trained from loss 15.1735 to validation 10.6205; resuming at epoch 1/step 12 completed epoch 2/step 16 with validation 9.5853.
+Validation roles are disjoint: selection / calibration_fit / calibration_assess = M5 13,055 / 7,840 / 5,217, M15 4,341 / 2,624 / 1,739; target overlap 0.
 
-### 3. Probabilistic outputs - PARTIAL
+## 3. Optimization
 
-`olm/models/probability_head.py` implements a K=4, 4-D Gaussian mixture with Cholesky `scale_tril`, softplus scales, `logsumexp` mixture NLL, `sample`, `sample_many`, `mean`, `dominant_mean` and `log_prob`. The candle likelihood includes the wick softplus Jacobian (`log p(u) = log p(a) - log sigmoid(a)`). This is a real density model, not a point regressor with fake error bars.
+Primary run: seed 7, 8 epochs, 1,320 optimizer steps, 747,896 parameters, full covariance, 4 mixture components, batch 32 M5 / 21 M15, LR 1e-4 with 300 warmup and cosine decay to 5%, CRPS weight 0.10, gradient clip 50.
 
-Calibration is not acceptable yet. The corrected one-epoch model reports parent NLL 2.5963, child NLL 2.6413, CRPS 34.7597, coverage@50 0.9073 and coverage@90 **1.0000** on the synthetic test split. Intervals are over-wide and the model is underfit. The original 12-epoch coverage was 0.7923/0.9926, but those numbers are invalid for the leakage reason below.
+- Mean raw gradient norm 5.66, max 181.72.
+- 5 / 1,320 steps clipped (0.379%); clipping is occasional safety, not the mechanism.
+- Mean shared-task cosine 0.009; tasks are weakly coupled through the trunk.
+- One optimizer updates both task paths every step. Task losses are each normalized by valid target count and combined with equal 0.5 weights.
+- Checkpoint selection is mean validation NLL, not sample CRPS; this fixed the earlier epoch-1 selection failure.
 
-### 4. Hierarchy - PASS
+## 4. Selection evidence
 
-`olm/data/datasets.py::_candidate_samples` accepts an M15 bucket only when its three M5 children have exactly the timestamps `target + 0/5/10 minutes` and reconstruct the parent under `np.allclose(..., atol=1e-10)`. `olm/models/decoding.py::aggregate_children_torch` recomputes the parent. `project_children_to_parent` is the documented final coherence projection. In an inference smoke run all children were valid and the projected maximum gap was **0.0**; the raw gap (0.006217 in that run) is logged separately so projection cannot hide disagreement.
+Primary seed, selection subset (128 samples):
 
-Generation samples a parent first, then exactly three children; `tests/test_forecast.py` asserts the four OHLC identities for every scenario.
+| Metric | M5 | M15 |
+|---|---:|---:|
+| NLL | 11.087 | 9.015 |
+| Predictive-mean MAE | 2.167 | 3.881 |
+| Persistence MAE | 2.246 | 4.129 |
+| AR(1) MAE | 2.177 | 3.944 |
+| Exact encoded CRPS | 0.502 | 0.463 |
+| Coverage@50 | 0.545 | 0.522 |
+| Coverage@90 | 0.909 | 0.885 |
+| Joint coverage@90 | 0.721 | 0.676 |
 
-### 5. Leakage - PASS after a critical fix
+Sample CRPS on the same set is 2.592 / 2.769; it is tail-dominated and not used for selection. Exact encoded CRPS is the primary probabilistic score.
 
-**Initial finding (FAIL):** H1 and H4 context was chosen by bar-open timestamp. For the example target `2024-03-17T22:25:00Z`, the selected H1 bar was 22:00-23:00 and the H4 bar was 20:00-00:00, both closing after the target started. **100%** of train, validation and test samples leaked this way. All metrics from that checkpoint are invalid.
+Replication seed 11, same architecture/data, fresh initialization: selection mean NLL 9.735 (M5 10.475, M15 8.996). This is better than seed 7, mainly on M5. The primary seed was not swapped after seeing it; seed variance is disclosed.
 
-**Fix:** `_completed_index` in `olm/data/datasets.py` selects the last bar whose open plus interval is `<= target_start`; inference uses the same rule in `Forecaster._latest_context`. `leakage_check` now returns per-resolution counts and asserts zero leaking context bars. The rebuilt 90-day synthetic dataset has 5,857/1,251/1,252 samples; the real prepared dataset has 56,709/12,153/12,154. Both report `ok: true` and `leaking: 0` for H1 and H4. `tests/test_datasets.py` and `tests/test_forecast.py` cover both training and inference.
+## 5. Calibration
 
-Other controls: chronological 70/15/15 splits, 60-minute embargo, normalizer fit only on pre-cutoff training M5 rows, and no random split. H1/H4 bars are context only; they never enter the target window.
+Factors are fitted on calibration_fit only and assessed on calibration_assess only. The transform fixes component locations and scales Cholesky rows per coordinate (covariance D Sigma D). An affine location-scaling variant was rejected because it worsened held-out NLL.
 
-### 6. Ingestion - PASS for the completed backfill
+Paired moving-block bootstrap on the assessment blocks (400 resamples; negative means the model has lower MAE):
 
-`olm/data/providers/twelvedata.py` implements retries, redaction and thread-local `requests.Session` objects. `olm/data/ingestion.py` implements per-account scheduling, resumable partitions, staged rebuilds and `download-history`. `olm/data/credentials.py` enforces the four gates.
+| Task | Model minus persistence (95% CI) | Model minus AR(1) (95% CI) | Energy score (95% CI) | Variogram (95% CI) |
+|---|---|---|---|---|
+| M5 | -0.0718 (-0.0765, -0.0673) | -0.0108 (-0.0140, -0.0078) | 2.497 (2.348, 2.659) | 4.31e-6 (3.71e-6, 4.87e-6) |
+| M15 | -0.2202 (-0.2358, -0.2064) | -0.0463 (-0.0571, -0.0364) | 4.199 (3.853, 4.534) | 1.13e-5 (8.55e-6, 1.43e-5) |
 
-The real 2024-2026 backfill has now run: **439 windows**, **0 failures**, distributed 88/87/87/89/88 across five provider accounts. Raw rows: 1,213,129 1-minute, 245,258 5-minute, 82,110 15-minute, 20,594 1-hour and 5,321 provider 4-hour candles. The planner uses <=5,000-record windows and treats `end` as exclusive. Retention and multi-account pooling are authorized; `TD_MODEL_TRAINING_APPROVED` remains false. The provider-native 4-hour series failed UTC alignment, so the staged 4-hour series is derived from the 1-hour series (4,853 complete bars); raw partitions are untouched.
+The paired intervals exclude zero on these blocks, but the margins are small, especially M5 vs AR(1). This is statistical evidence on one assessment period, not an economic-edge claim.
 
-### 7. Splits, checkpoints and resume - PASS
+Seed 7 factors: M5 [2.3, 0.7, 0.7, 0.9]; M15 [2.0, 0.8, 0.8, 1.0].
 
-`olm/training/checkpointing.py` stores model, optimizer, scheduler, epoch, global step, config, normalizer, dataset metadata and best validation. Reloading a saved model produced `max_abs_logit_diff_reloaded: 0.0` and child loc difference `0.0`. A real resume run continued from epoch 1/step 12 to epoch 2/step 16 without resetting weights. `tests/test_training.py` covers save/load and resume.
+| Metric | M5 before | M5 after | M15 before | M15 after |
+|---|---:|---:|---:|---:|
+| NLL | 12.341 | 12.054 | 10.167 | 9.652 |
+| Exact encoded CRPS | 0.517 | 0.511 | 0.447 | 0.443 |
+| Coverage@50 | 0.518 | 0.517 | 0.486 | 0.494 |
+| Coverage@90 | 0.849 | 0.902 | 0.851 | 0.901 |
+| Joint coverage@90 | 0.515 | 0.723 | 0.535 | 0.719 |
 
-Caveat: portability was tested in the same Python/PyTorch environment, not across PyTorch major versions or operating systems.
+Per-coordinate coverage@90 after calibration: M5 open 0.916 / high 0.921 / low 0.950 / close 0.819; M15 0.887 / 0.917 / 0.939 / 0.859. Coverage@50 per coordinate: M5 0.507 / 0.544 / 0.580 / 0.435; M15 0.462 / 0.501 / 0.563 / 0.449. Aggregate coverage is repaired; the close coordinate and the joint region are not.
 
-### 8. Baselines and walk-forward - PARTIAL
+Seed 11 factors differ (M5 [2.0, 0.9, 0.7, 0.9], M15 [2.6, 0.8, 0.8, 1.0]); calibrated assessment mean NLL is 10.252, coverage@90 0.9156 / 0.9248. Calibration transfers imperfectly across seeds, which is reported.
 
-Persistence is computed inside `evaluate_predictions` (`parent_mae_persistence`, `child_mae_persistence`). AR(1) is now wired: parameters are fitted only on contiguous training-split pairs; parent AR(1) is one-step and child AR(1) is a recursive M5 baseline (`child_mae_ar1_recursive`). `build_m5_only_model` builds a genuine no-context ablation, but no separately trained M5-only checkpoint exists.
+## 6. Controlled comparisons
 
-`olm/evaluation/blocks.py::evaluate_sequential_blocks` evaluates one fixed model on sequential time blocks. It is explicitly labelled as **not** a retrained walk-forward. A true walk-forward that refits the model per fold is still missing.
+Matched 4-epoch selection comparisons, same seed/data:
 
-### 9. Inference, scenarios and API - PASS mechanically, FAIL on quality
+| Variant | Mean NLL | M5 NLL | M15 NLL | Exact CRPS M5/M15 |
+|---|---:|---:|---:|---:|
+| Full covariance + CRPS | 10.138 | 11.172 | 9.105 | 0.502 / 0.465 |
+| Diagonal covariance + CRPS | 10.153 | 11.107 | 9.199 | 0.505 / 0.466 |
+| Full covariance, NLL only | 10.250 | 11.313 | 9.187 | 0.504 / 0.467 |
 
-`olm/inference/forecast.py` samples a parent and three children, keeps previous-child closes, projects to the parent and logs raw/projected gaps. On a 16-sample smoke run it built 32 scenarios in 0.206 s; all child OHLC checks passed and the projected gap was 0.0. The FastAPI service exposes `/health`, `/v1/model`, `/v1/forecast`, `/v1/actual` and `/v1/predictions/{id}`; forecast IDs are shortened to 24 hex. `tests/test_api.py` covers the round trip.
+Full covariance and the CRPS term are retained by mean NLL and exact CRPS, but the margins are small. The diagonal comparison is not evidence of a large covariance effect.
 
-Quality fails. On the corrected synthetic test set the model parent MAE is **20.7253** versus persistence **0.7034**; child MAE is **96.3164** versus persistence **0.4204**. The predictive mixture includes low-weight far components, so both the mixture mean and sampled tails are too wide. This is a model/data/training problem, not hidden by the coherence projection. The API is also unauthenticated and binds localhost by default; do not expose it publicly as-is.
+## 7. What is not established
 
-### 10. Real-data readiness - PARTIAL
+- No economic edge, trading rule, order execution or profitability claim.
+- No test-set metric; the final test remains sealed.
+- No claim that joint 90% regions are calibrated; their intersection is about 0.72.
+- No claim that the model beats persistence/AR(1) by a large economic margin. The paired assessment intervals exclude zero, but M5 vs AR(1) is only about 0.011 price units.
+- No free-running rollout training, scheduled sampling, M1 generation, extra instruments, indicators or manual SMC labels.
+- No weekend-open model yet.
+- Sample CRPS is heavy-tailed; exact encoded CRPS is stable but is not a price-space economic score.
 
-The data path is now exercised: gated `download-history`, staged rebuild, `prepare-datasets --source twelvedata`, exact child alignment, one shared model, overlapping windows and day-balanced batches. The real prepared dataset is 56,709/12,153/12,154 with an unchanged test partition. What is missing is a real-data training run (gate false), rotated credentials, a retrained walk-forward and a champion comparison against persistence.
+## 8. Reproduce
 
-## Prioritized remediation
-
-**P0 - before any real training**
-
-1. Rotate every Twelve Data key pasted into chat. Put only rotated keys in `.env`; never print or commit them.
-2. Keep the retained data under the existing retention permission. Obtain written **model-training** authorization, then set `TD_MODEL_TRAINING_APPROVED=true` for that run only. Keep pooling/commercial gates separate.
-3. The 2024-2026 backfill is complete and validated; retain the frozen manifest with SHA-256. Do not silently rewrite it.
-4. Retrain from scratch. Do not resume the leaky checkpoint and do not promote it.
-5. Evaluate on the untouched chronological test split against persistence and AR1. Require the model to beat persistence on MAE **and** show usable calibration before any promotion.
-
-**P1 - before calling it a foundation model**
-
-6. Implement retrained walk-forward folds; the current sequential-block report is not a walk-forward.
-7. Train a separate M5-only Transformer and compare it on the same frozen splits; AR(1) is already wired.
-8. Diagnose mixture collapse/over-wide scales (component weights, scale floors, temperature/calibration, likelihood weighting) and tune the scheduled predicted-parent probability; the hook exists as `parent_teacher_forcing_prob`.
-9. Add a real provider integration test with recorded fixtures and a concurrency test that proves per-account request budgets.
-
-**P2 - engineering**
-
-10. Remove temporary audit scripts, untrack generated `artifacts/`, and add API authentication/rate limiting before any non-local deployment.
-
-## What was actually changed during remediation
-
-- Point-in-time H1/H4 selection in training and inference, plus leakage assertions and tests.
-- Gap-aware resolution aggregation that drops incomplete windows instead of fabricating candles.
-- Thread-local HTTP sessions and a configurable concurrency cap.
-- Exclusive `end` boundary handling in download windows.
-- Dominant-component diagnostics while retaining the mathematically correct mixture mean as `expected`.
-- Persistence and training-only AR(1) metrics, plus a genuine M5-only model builder.
-- Scheduled parent sampling for child training (`parent_teacher_forcing_prob`), defaulting to full teacher forcing.
-- Batch-level and epoch-level JSONL logs, atomic `status.json`, SVG learning curves and a `monitor` command.
-- Exact child-timestamp validation with a frozen split-boundary universe, and inverse-weekday training sampling.
-- `--threads`, `--num-workers`, `--parent-teacher-forcing` and `--no-day-balance` CLI options.
-
-## Final answer to the central question
-
-If the data, API and dashboard code are removed, **a genuine independently trainable PyTorch network remains**. It has a real causal transformer, real mixture densities, a parent head, a sequential child decoder, multi-task losses and a working optimizer/checkpoint path.
-
-It is **not yet a validated XAU/USD foundation model**. The only long run is invalid due to lookahead; the only leakage-free run is a one-epoch synthetic smoke model that loses badly to persistence. The real 2024-2026 data and leakage-free tensors are staged, but no real-data optimization has been authorized. Starting one requires rotated credentials, explicit training authorization and a fresh initialization; do not resume the invalid checkpoint.
+See docs/TRAINING_GUIDE.md. Primary artifacts: artifacts/multitask_dense/runs/dense_seed7_corrected-20261130T131555Z/; replication: artifacts/multitask_dense/runs/dense_seed11_corrected-20261130T134426Z/. Calibration and assessment JSON are in each run directory.

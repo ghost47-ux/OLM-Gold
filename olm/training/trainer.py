@@ -68,6 +68,7 @@ class Trainer:
             weight_decay=self.config.training.weight_decay,
         )
         self.steps_per_epoch = max(1, math.ceil(len(self.bundle.train) / self.config.training.batch_size))
+        self.checkpoint_every_steps = max(0, int(self.config.training.checkpoint_every_steps))
         self.total_steps = self.config.training.max_steps or self.steps_per_epoch * self.config.training.epochs
         self.scheduler = build_scheduler(
             self.optimizer, self.total_steps, self.config.training.warmup_steps, self.config.training.min_lr_ratio
@@ -136,7 +137,15 @@ class Trainer:
         }
         tmp = self.status_path.with_suffix('.json.tmp')
         tmp.write_text(json.dumps(status, indent=2), encoding='utf-8')
-        os.replace(tmp, self.status_path)
+        # A reader or antivirus can briefly hold status.json; never abort training for telemetry.
+        for attempt in range(6):
+            try:
+                os.replace(tmp, self.status_path)
+                break
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.05)
 
     def _render_curves(self) -> None:
         try:
@@ -227,6 +236,8 @@ class Trainer:
                 }
                 self._log_batch(batch_record)
                 self._write_status('running', batch_record)
+                if self.checkpoint_every_steps and self.global_step % self.checkpoint_every_steps == 0:
+                    self._save(f'{self.run_name}_last.pt', self.best_val)
                 if self.global_step % train_cfg.log_every == 0 or self.global_step == 1:
                     logger.info(
                         'step %d/%d | loss %.4f | parent %.4f | child %.4f | agg %.4f | cons %.4f | lr %.2e | |g| %.2f | %.1f samples/s',
@@ -237,6 +248,8 @@ class Trainer:
                     stop = True
                     break
             self.epoch += 1
+            # Preserve the completed epoch even if validation cannot allocate.
+            self._save(f'{self.run_name}_last.pt', self.best_val)
             val = evaluate_validation(
                 self.model, val_loader, self.config, self.device, self.bundle.normalizer,
                 n_samples=train_cfg.eval_samples, ar1_params=self.ar1_params,

@@ -1,138 +1,91 @@
 # Research Decisions
 
-This file records choices that materially affect what the model can claim. Numbers are measured on the development machine unless marked otherwise.
+This file records choices that constrain what the current OLM can claim. Historical hierarchy decisions are marked obsolete; they are kept because old checkpoints and reports remain in the repository.
 
-## D1. Model the hierarchy directly, not a single candle
+## D1. One model, one backbone, two independent heads
 
-**Decision:** one parent distribution plus three conditional child distributions, with exact OHLC aggregation.
+**Decision:** train a single shared causal Transformer with independent M5 and M15 adapters and mixture heads. Use one optimizer and `L_total = 0.5 L_M5 + 0.5 L_M15`.
 
-**Why:** independent M5 predictions can violate `parent.high >= each child.high`, and an M15 model cannot answer questions about the path inside the bar. The hierarchy is the smallest unit that preserves both the parent view and intra-bar structure.
+**Why:** the user requirement is one OLM that improves from every parallel task batch, not separate M5 and M15 models. Sharing representations is the transfer mechanism; independent heads preserve different targets and distributions.
 
-**Rejected:** four independent per-resolution models; a single M5 model with no explicit parent; generating children independently and fixing them only at post-processing.
+**Rejected:** separate daily models, separate optimizers on shared parameters, a parent-child decoder, and parent/child aggregation losses. The earlier hierarchy conditioned the M5 child on the completed future M15 parent, which leaked future information and invalidated clean M5 skill.
 
-**Cost:** generation is autoregressive over four steps, not one; training needs aligned triplets and rejects misaligned candidates.
+## D2. Correct one-step teacher forcing
 
-## D2. Invertible candle coordinates with softplus wicks
+**Decision:** for a window of actual inputs, target j is input j+1; the last target is the next unseen candle. Training uses dense contiguous blocks of L targets: inputs s-1..s+L-2 predict targets s..s+L-1, with no target overlap, padded/masked partial blocks, and H1/H4 context frozen at the block's first input timestamp.
 
-**Decision:** `(g, b, a_u, a_d)` with `a = log(exp(u+eps)-1)`, decoded by softplus minus epsilon, plus the log-sigmoid Jacobian.
+**Why:** this is the LLM-style next-token objective at candle granularity. It gives the model actual history while never supplying the answer at the same position. Dense blocks make every eligible weekday target contribute once per epoch without a separate context encode per target; freezing context at the block start guarantees point-in-time context for all predictions.
 
-**Why:** raw OHLC has hard ordering constraints (`high >= max(open,close)`, etc.). A Gaussian or mixture directly on prices assigns mass to invalid candles. The transform maps the valid region to unconstrained coordinates and is analytically invertible.
+**Rejected:** pairing input `s-W..s-1` with targets `s..s+W-1` (that is a W-step-ahead objective), supplying a completed M15 bar to its M5 children, or using target-time context.
 
-**Rejected:** clipping raw Gaussian samples (biases the distribution and hides invalid mass); Dirichlet on normalized ranges (cannot represent absolute price/body jointly); quantile regression only (no joint density across the four coordinates).
+## D3. Invertible candle coordinates
 
-**Cost:** wick coordinates can produce extreme values when the sampled latent is large; decoding clamps only at zero, so evaluation checks the resulting OHLC validity.
+**Decision:** `(g, b, a_u, a_d)` with inverse-softplus wicks and a Jacobian diagnostic.
 
-## D3. Mixtures of 4-D Gaussians with Cholesky covariance
+**Why:** raw OHLC has hard ordering constraints; an unconstrained density on prices assigns mass to invalid candles. The transform is analytically invertible and preserves the joint four-coordinate object.
 
-**Decision:** `K=4` components, each with a full 4x4 Cholesky factor, diagonal softplus plus `min_scale=1e-4`.
+**Rejected:** clipping raw Gaussian samples, independent per-coordinate heads, Dirichlet-only models.
 
-**Why:** a full covariance captures body/wick correlations and cross-coordinate dependence. A diagonal Gaussian would factorize the candle and lose the joint structure the task asks for. Cholesky guarantees positive definiteness and gives a stable `log_prob`.
+## D4. Full-covariance mixtures with a scale floor
 
-**Rejected:** independent per-coordinate heads; normalizing flows (more parameters and tuning, no clear gain at this data scale); fixed-variance Gaussian.
+**Decision:** `K=4` components, full 4x4 Cholesky covariance, softplus diagonal plus `min_scale`. Use Gaussian as the selected current family; Student-t remains a supported candidate.
 
-**Cost:** `K * 14` output numbers per candle; mixture collapse is possible and is monitored through component usage in future work.
+**Why:** the four coordinates are dependent (body/wick/cross correlations); a diagonal model loses this. The floor prevents singular covariance and the Cholesky parameterization guarantees positive definiteness. A covariance floor and conditioning diagnostics address the probability/gradient pathology found in the old run.
 
-## D4. Condition each child on the parent and earlier children
+**Rejected:** a fixed-variance Gaussian, a diagonal-only head as the primary model, and choosing Student-t solely because it improved NLL. In the pilot, Student-t had lower NLL but worse CRPS/calibration, so it was not selected. At the matched 4-epoch budget, full covariance gave mean selection NLL 10.138 and exact encoded CRPS 0.502/0.465; diagonal gave 10.153 and 0.505/0.466. Full covariance is retained, but the difference is small and is not overclaimed.
 
-**Decision:** `p(P|H) p(C1|H,P) p(C2|H,P,C1) p(C3|H,P,C1,C2)`.
+## D5. Probability repair before model claims
 
-**Why:** this is the exact chain rule for the joint, not an independence approximation. It also gives generation a natural causal order matching time.
+**Decision:** validate the mixture likelihood and calibration with NLL, CRPS, 50/90 coverage, interval widths, PIT, per-coordinate coverage, mixture weights, diagonal scales, Student-t `df`, and covariance condition numbers. Fix aggregation bugs before comparing candidates.
 
-**Rejected:** predicting all three children in parallel from the parent (conditional independence, wrong joint); a single 12-coordinate head (loses sequential structure and makes free running impossible).
+**Why:** an earlier validation report divided batch means by the number of target candles instead of the number of batches, producing impossible `df ~= 0.003`, `coverage ~= 0`, and `width ~= 1e7` values. That was a reporting bug, not a model result. The corrected evaluator divides row sums by rows and batch means by batches.
 
-## D5. Multi-resolution history with one shared context trunk
+**Sampling guard:** Student-t diagnostic sampling caps the chi-square scale multiplier at `2.5`. This is sampling-only; the likelihood is untouched. Without it, one near-zero chi-square draw can create a trillion-unit interval and dominate mean width/CRPS.
 
-**Decision:** 192 M5 / 64 M15 / 32 H1 / 16 H4 tokens, separate learned timeframe embeddings, two shared causal context layers, four-layer M5 trunk, 4-way fusion.
+## D6. No model selection on NLL alone
 
-**Why:** gold has session and multi-day structure that a 16-hour M5 window alone cannot see. A shared context trunk keeps parameters and CPU cost down.
+**Decision:** select checkpoints by mean validation NLL: `0.5 * (NLL_M5 + NLL_M15)`. CRPS, coverage, widths and PIT are reported for diagnosis, not used for checkpoint choice.
 
-**Rejected:** concatenating all resolutions into one long sequence (quadratic cost, alignment complexity); one model per timeframe (no joint state); no context (the ablation is available via `--no-context`).
+**Why:** NLL is the proper likelihood objective and is stable under rare tail draws. The earlier combined sample-CRPS/coverage score was rejected after a single rare wick draw moved the score from 2.85 to 13.93 while NLL was still improving, selecting epoch 1 instead of the best-likelihood epoch. Selection now uses only the disjoint selection subset; calibration uses different subsets.
 
-## D6. Teacher forcing plus a separate free-running evaluation
+## D7. Weekday-only primary training; no invented candles
 
-**Decision:** train on `[state, actual parent, actual C1, actual C2]`; evaluate both one-step teacher-forced metrics and free-running three-child generation.
+**Decision:** filter primary M5/M15 target windows to UTC weekdays; retain weekend raw data, report weekend counts separately, and do not fill Friday-to-Monday gaps.
 
-**Why:** teacher forcing gives stable, parallel training. It can hide exposure bias, so free-running metrics are reported separately. Training loss alone is never treated as forecast skill.
+**Why:** XAU/USD is a 24/5 instrument, not 24/7. The provider feed includes weekend sessions from April 2025, creating a large covariate shift (weekend validation share ~28.4%, much lower volatility). Skipping weekend targets for the primary experiment avoids wasting optimization on a different regime while preserving the raw data for later work.
 
-**Rejected:** scheduled sampling early in training (extra complexity; free-running evaluation catches the gap); only free-running training (slow, unstable at this scale).
+**Rejected:** deleting raw weekend rows, fabricating Monday candles, or pretending the instrument trades continuously.
 
-## D7. Multi-task loss with aggregate and consistency terms
+## D8. Chronological splits, frozen test, validation-only calibration
 
-**Decision:** parent NLL + child NLL + 0.5 aggregate reconstruction + 0.25 parent/child consistency, SmoothL1 in log-price space.
+**Decision:** use the frozen manifest boundaries and embargo; train on training targets, select on validation, never touch test until the architecture/probability/calibration choices are frozen. Fit any covariance multiplier on validation only.
 
-**Why:** pure likelihood trains each head but does not force the aggregate of child means to look like a valid parent. The aggregate term grounds children in the observed parent; the consistency term couples the two heads.
+**Why:** random splits and test peeking make claims meaningless. A small set of validation-fitted covariance factors is low-dimensional post-hoc calibration, not a new model search. The five-way split is now explicit: selection, calibration_fit, calibration_assess, test sealed. For the primary seed, factors `[2.3, 0.7, 0.7, 0.9]` (M5) and `[2.0, 0.8, 0.8, 1.0]` (M15) were fitted on calibration_fit and assessed on calibration_assess: NLL improved from 12.341 to 12.054 and 10.167 to 9.652; coverage@90 reached 0.902 and 0.901. Per-coordinate close coverage remains 0.819 / 0.859 and joint coverage@90 is 0.723 / 0.719. These residuals are reported, not hidden.
 
-**Rejected:** a hard aggregation layer inside the decoder (non-differentiable extrema; would require approximations); post-hoc projection during training (hides disagreement instead of penalizing it).
+## D9. Gradient diagnosis, not just clipping
 
-## D8. Chronological splits, training-only normalizer, embargo
+**Decision:** log raw and clipped norms, shared per-task gradient norms, task-gradient cosine, cross-head gradients, head gradients and shared submodule groups. Investigate covariance scale collapse, conditioning, mixture weights and LR before changing a clip threshold.
 
-**Decision:** sort by target timestamp, 70/15/15, 60-minute embargo, normalizer fit only on M5 rows before the training boundary.
+**Finding:** the old hierarchy run rose from raw norm 151.8 to 1,939.1 with near-universal clipping at 1.0. In the current dense primary run (threshold 50), mean raw norm is 5.66 and max 181.72; 5/1,320 steps were clipped (0.379%). Mean shared-task cosine is 0.009. Clipping is occasional safety, not the training mechanism. Component weights still concentrate (max about 0.80, entropy 0.90-1.00) and some condition numbers reach about 53; these remain open.
 
-**Why:** random splits leak future volatility regimes; fitting normalization on all data leaks future scale. The embargo prevents adjacent windows from straddling a boundary.
+## D10. CPU-first efficiency
 
-**Rejected:** random or stratified random splits; per-split normalizers (incomparable model coordinates); walk-forward CV in the first release (cost; see D12).
+**Decision:** vectorized sequence windows, 2 CPU threads for the measured benchmark, batch-size comparison at 16/32/64, checkpointing, resume and early stopping. No per-candle Python training loop.
 
-## D9. Coherence projection after sampling
+**Benchmark result:** 16 -> 0.192 s/step, 32 -> 0.385 s/step, 64 -> 0.788 s/step, all about 3,900-4,000 target candles/s on the development machine. Batch 32 is the selected compromise; batch 64 gives no throughput gain and raises memory.
 
-**Decision:** clamp children into the sampled parent range, force first open/last close and extreme wicks, then assert exact aggregation. Report the raw pre-projection gap.
+## D11. Dense targets and true coverage
 
-**Why:** a probabilistic model will occasionally produce a child outside the sampled parent range. Returning an incoherent scenario would violate the product contract; discarding it would bias the sample toward easy cases.
+**Decision:** build dense blocks that cover every eligible weekday target exactly once per epoch, detect duplicates, and report coverage against the weekday target count. Context overlap is allowed; target overlap is not. Blocks that lack historical inputs are excluded and counted.
 
-**Rejected:** rejection sampling until coherent (unknown acceptance rate, biases the distribution, unbounded latency); no projection (broken hierarchy).
+**Why:** overlapping sparse windows silently overweight dense periods and make the effective target distribution unverifiable. The audit shows 0 duplicates, 99.406% M5 and 99.408% M15 training coverage, with only 936 M5 / 312 M15 context exclusions; validation and test are 100% covered. The logged target-driven steps are therefore per-epoch target passes, not just optimizer ticks.
 
-**Risk:** projection can mask disagreement. The raw gap is logged and the docs call this a projection, not a probabilistic correction.
+## D12. Mean-preserving covariance calibration
 
-## D10. CPU-first model size and no dropout in the default profile
+**Decision:** fit one covariance factor per OHLC coordinate on calibration_fit, leave component locations fixed, scale each Cholesky row, assess on calibration_assess, and report NLL/CRPS/coverage before and after. An affine variant that also scaled component locations about the mixture mean was tested and rejected because it degraded held-out NLL without improving coverage.
 
-**Decision:** `d_model=128`, 4 layers, 4 heads, `d_ff=384`, 1,493,752 parameters, dropout 0.0 in the default CPU profile.
+**Why:** scaling only the covariance repairs marginal intervals while retaining the fitted component locations; it improved both NLL and CRPS on the disjoint assessment blocks. The transform changes correlations by design, and joint coverage is reported, not assumed preserved. The factors are not a guarantee under regime shift; seed 11 produced different factors and over-covered M5 at 90%, which is disclosed.
 
-**Why:** the original 3.1M profile measured 2.7-5.1 s per batch-64 step on the development CPU; most of the excess was PyTorch CPU dropout (1.6 s/step at p=0.05). The smaller profile measured ~1.1 s/step with dropout 0 and ~2.7 s/step at p=0.05. At this data scale, weight decay and early stopping are the practical regularizers.
+## D13. Legacy hierarchy
 
-**Rejected:** keeping 3.1M parameters and 10% dropout (a 12-epoch run would take hours and still be synthetic-only); GPU assumptions (the target environment is CPU-only).
-
-**Risk:** no dropout can overfit a small real dataset. Re-enable a small rate on larger data and monitor validation; the cost is documented in `docs/CPU_OPTIMIZATION.md`.
-
-## D11. Local experiment tracking, no external service
-
-**Decision:** JSON/JSONL run directories plus a champion registry with explicit required metrics, minimum test samples and a minimum improvement margin.
-
-**Why:** reproducibility with no network dependency; champion changes are auditable and cannot happen on a single noisy metric.
-
-**Rejected:** MLflow as a hard dependency (optional extra only); automatic promotion on training loss (not a forecast metric).
-
-## D12. Sequential blocks, not a retrained walk-forward backtest
-
-**Decision:** `evaluate --folds N` scores consecutive blocks of the held-out split with one fixed model. The output explicitly says this measures temporal stability, not a retrained walk-forward backtest.
-
-**Why:** a true walk-forward backtest requires refitting the normalizer and model at each origin, which is expensive and easy to implement incorrectly. Shipping a mislabeled backtest would be worse than shipping an honest stability diagnostic.
-
-**Still missing:** expanding-window retraining with per-fold normalization and per-fold model selection. This is the next evaluation milestone before any economic claim.
-
-## D13. No external LLM and no trading layer
-
-**Decision:** the model is a from-scratch PyTorch network. It emits distributions over candles, not trade instructions.
-
-**Why:** the specification asks for a foundation model, and an LLM wrapper would add no calibrated density over OHLC. Position sizing and execution introduce risks outside the scope.
-
-## D14. Authorization gates and credential hygiene
-
-**Decision:** four gates default to false; bulk retention and provider-data training are blocked in code; keys are read from `.env` only, masked in reports and redacted in logs.
-
-**Why:** provider terms and account ownership are external constraints, not configuration preferences. A convenience default that enables bulk retention would be unsafe.
-
-**Risk:** users can set the gates to true without actually having permission. The software cannot verify a contract; the documentation and error messages state the requirement.
-## D15. Point-in-time H1/H4 context and gap-preserving aggregation
-
-**Decision:** H1 and H4 context uses the last bar whose close is at or before the target start. Market closures remain gaps; `aggregate_buckets` drops incomplete or internally gapped buckets instead of fabricating a candle.
-
-**Why:** the original index-by-open rule selected the bar containing the target, so its close was future information. The audit found 100% leakage in all splits. Gap-filling would instead invent prices across weekends and holidays.
-
-**Trade-off:** sample counts drop slightly at boundaries, and a context window can span a weekend. That is correct: the model sees the real elapsed time and the lifecycle features, not imputed candles.
-
-## D16. Scheduled predicted-parent exposure
-
-**Decision:** `parent_teacher_forcing_prob` controls the probability of feeding the actual parent embedding to the child decoder during training; the rest of the batch receives a sampled parent. The default is 1.0 (full teacher forcing) for backward compatibility.
-
-**Why:** the child decoder is trained on the actual parent but at inference it must consume a predicted parent. Lowering the probability later in training exposes it to its own errors without discarding the stable early signal.
-
-**Risk:** too much predicted-parent exposure early destabilizes the child loss. Start at 1.0, anneal only after validation loss has plateaued, and compare free-running metrics, not training loss.
+The former `p(P) p(C1|P) p(C2|P,C1) p(C3|P,C1,C2)` decomposition and aggregation loss are **obsolete for current claims**. They remain in code/docs as a historical experiment. Its parent-to-child future conditioning and hierarchy losses are not used by the current multi-task model.

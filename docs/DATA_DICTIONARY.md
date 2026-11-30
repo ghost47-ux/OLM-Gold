@@ -8,8 +8,7 @@
 | Provider | Twelve Data |
 | Exchange label | `Commodity Aggregate` |
 | Timezone | UTC |
-| Base interval | `5min` |
-| Parent interval | `15min` |
+| Primary task intervals | `5min` and `15min` (independent heads) |
 | Context intervals | `1h`, `4h` |
 | History intervals ingested | `1min`, `5min`, `15min`, `1h`, `4h` |
 
@@ -37,11 +36,11 @@ Invariants for every row: prices finite and strictly positive; `high >= max(open
 ```
 <data-root>/
   raw/
-    XAUUSD/5min/20250101T0000_20250201T0000.parquet   # immutable request windows
-    XAUUSD/15min/...
-    XAUUSD_synthetic_5min.parquet                    # only when source=synthetic
+    XAU_USD/5min/20250101T0000_20250201T0000.parquet  # immutable request windows
+    XAU_USD/15min/...
+    XAU_USD_synthetic_5min.parquet                   # only when source=synthetic
   staged/
-    XAUUSD_5min.parquet                              # deduplicated union of raw partitions
+    XAU_USD_5min.parquet                             # deduplicated union of raw partitions
   manifests/
     ingest_XAU_USD_5min.json                         # completed windows + provider metadata
     prepared_XAU_USD.json                            # tensor build + hashes
@@ -49,7 +48,7 @@ Invariants for every row: prices finite and strictly positive; `high >= max(open
 
 Raw partitions are written atomically and never edited. `rebuild_staged` concatenates partitions, sorts by timestamp, keeps the last duplicate and writes atomically. The prepared manifest records source, row counts, split sizes, temporal width, normalizer statistics and array hashes.
 
-Synthetic fixtures use `XAUUSD_synthetic_*` paths and `source='synthetic'`; they can never be confused with `XAUUSD_*` provider files.
+Synthetic fixtures use `XAU_USD_synthetic_*` paths and `source='synthetic'`; they can never be confused with `XAU_USD_*` provider files.
 
 ## Encoded coordinates
 
@@ -87,22 +86,21 @@ Session clocks use `zoneinfo` (Tokyo, London, New York), so DST is handled by th
 
 ## Sample indexing
 
-One sample is one target M15 parent:
+One sample is one independent task window. For task `r` in `{m5, m15}` and first input index `a`:
 
 | Key | Meaning |
 | --- | --- |
-| `i` | index of the last observed M5 bar before the target children |
-| `p15` | index of the target M15 parent |
-| `j1` / `j4` | last completed H1 / H4 indices at `i` |
-| `target_ts` | timestamp of the first target M5 child |
-| `parent_prices` | actual M15 OHLC |
-| `child_prices` | actual `(3,4)` M5 OHLC |
-| `parent_enc` | normalized model coordinates `(4,)` |
-| `children_enc` | normalized model coordinates `(3,4)` |
-| `m15_prev_close` | previous M15 close used to encode/decode the parent |
-| `children_prev_close` | `(3,)` previous closes: parent open, C1 close, C2 close |
+| `a` | index of the first input candle |
+| `x` | actual input coordinates `(W, 4)` |
+| `x_temporal` | clock features for the input candles `(W, 14)` |
+| `target` | actual normalized next candles `(W, 4)`, with `target[j] == x[j+1]` in-window |
+| `target_prices` | decoded actual OHLC `(W, 4)` |
+| `target_prev_close` | previous close for each target `(W,)` |
+| `target_ts` | UTC bar-open timestamps of the targets `(W,)` |
+| `h1` / `h4` | historical context tokens |
+| `h1_temporal` / `h4_temporal` | context clock features |
 
-Context windows end before `target_ts`. The M15 context stops at `p15-1`; H1/H4 use the last bar whose close (`open + interval`) is `<= target_ts`, so no context bar contains future target prices.
+The H1/H4 indices are frozen at `a`, the first input candle, not at each target. There is no parent, M15-child, aggregation or future-parent key in a task sample.
 
 ## Split manifest
 
@@ -110,18 +108,17 @@ Context windows end before `target_ts`. The M15 context stops at `p15-1`; H1/H4 
 
 ```json
 {
-  "source": "synthetic",
-  "provider": "synthetic-fixture",
-  "licensed": false,
-  "rows": {"1min": 129600, "5min": 25920, "15min": 8640, "1h": 2160, "4h": 540},
-  "splits": {"train": 0, "val": 0, "test": 0},
-  "boundaries": {"train_end": "...", "val_end": "...", "embargo_minutes": 60},
-  "normalizer": {"mean": [0, 0, 0, 0], "std": [1, 1, 1, 1]},
-  "hashes": {"normalizer": "..."}
+  "source": "twelvedata",
+  "provider": "Twelve Data",
+  "synthetic": false,
+  "rows": {"5min": 245258, "15min": 82110, "1h": 20594, "4h": 4853},
+  "boundaries": {"train_end": "2026-03-18T01:45:00Z", "val_end": "2026-07-22T18:45:00Z", "embargo_minutes": 60},
+  "normalizer": {"mean": ["..."], "std": ["..."]},
+  "hashes": {"normalizer": "e0c186f2f0b1ae3d"}
 }
 ```
 
-Exact counts depend on history length and rejected samples. The manifest is versioned by array hashes, not by wall-clock time alone.
+The prepared manifest records total staged rows and frozen boundaries, not a single split count. Split row counts differ by resolution: M5 has about three times as many rows as M15, and weekday filtering differs. `artifacts/multitask_dense/data_audit.json` is the authoritative source for raw, weekday, dense-block and target counts. Dense coverage is M5 5,250 train blocks / 156,710 targets, 817 / 26,112 validation, 816 / 26,097 test; M15 3,430 / 52,394, 545 / 8,704, 545 / 8,699. Duplicates are 0; training coverage is 99.406% / 99.408%, with only context-insufficient exclusions. Validation/test coverage is 100%. The manifest is versioned by array hashes, not by wall-clock time alone.
 
 ## Forecast log
 

@@ -1,18 +1,37 @@
 # Architecture
 
-## 1. Problem decomposition
+## 1. Current scope
 
-OLM-Gold models the joint distribution of one aligned M15 candle and its three M5 children:
+OLM-Gold currently models two independent next-candle distributions, one for M5 and one for M15, on the same historical XAU/USD stream. They are not separate models: a single shared Transformer backbone produces representations for both tasks, and each task has its own adapter and mixture-density head.
 
 ```
-p(P, C1, C2, C3 | H) = p(P | H) * p(C1 | H, P) * p(C2 | H, P, C1) * p(C3 | H, P, C1, C2)
+            shared historical encoders
+                 /            \
+          M5 adapter      M15 adapter
+              |                |
+         M5 head           M15 head
+              |                |
+      p(C_{t+1}|...)     p(C_{t+1}|...)
 ```
 
-`H` is multi-resolution history: 192 M5 bars, 64 M15 bars, 32 H1 bars and 16 H4 bars, plus the calendar features for every timestamp. The three children are ordered chronologically inside the parent and are exactly 5 minutes each.
+There is **no parent-child prediction dependency** and **no parent-child aggregation loss** in the current objective. An M15 target is never supplied to the M5 decoder, and an M5 child is never supplied to the M15 decoder.
 
-The decomposition is not an independence assumption. Each child factor is conditioned on the sampled parent and every earlier sampled child, so the three children are dependent through the decoder state.
+## 2. Sequence and teacher forcing
 
-## 2. Candle encoding
+For either task, a training window contains `W` actual input candles and `W` one-step targets:
+
+```
+inputs   = x[a], x[a+1], ..., x[a+W-1]
+targets  = x[a+1], x[a+2], ..., x[a+W]
+```
+
+Therefore for every in-window position j, target[j] == input[j+1]. The hidden state at input position j predicts the actual candle at j+1; at the next position the model receives that actual candle as teacher forcing. The final target is the candle immediately after the window.
+
+Training uses dense blocks, not one sparse window per target. A block of L targets starting at target index s consumes inputs s-1 .. s+L-2 and predicts targets s .. s+L-1. The block is shifted by exactly one candle and target runs do not overlap. A final partial block is padded and masked. This makes each eligible weekday target contribute once per epoch while amortising context-encoding cost. Blocks whose required historical inputs do not exist are excluded and counted in data_audit.json.
+
+The H1 and H4 context tokens are chosen at the **first input timestamp**, not at each target timestamp and not from the completed future window. This guarantees that context is historical for every prediction in the sequence.
+
+## 3. Candle encoding
 
 For previous close `PC` and candle `(O, H, L, C)`:
 
@@ -23,127 +42,79 @@ u = ln(H / max(O, C))
 d = ln(min(O, C) / L)
 ```
 
-`g` and `b` are unconstrained; `u` and `d` are non-negative. Model coordinates use a softplus inverse:
+`g` and `b` are unconstrained. `u` and `d` are non-negative and are mapped to unconstrained coordinates by an inverse softplus:
 
 ```
-a_u = log(exp(u + eps) - 1),  a_d = log(exp(d + eps) - 1),  eps = 1e-8
+a_u = log(exp(u + eps) - 1)
+a_d = log(exp(d + eps) - 1)
 ```
 
-Decoding is exact for the positive part: `u = softplus(a_u) - eps`, clamped at zero. The change of variables contributes
+Decoding clamps at zero only after the softplus. The Jacobian `-log sigmoid(a)` per wick is available for candle-space diagnostics. Training uses standardized model coordinates; price-space metrics decode predictions and actuals with the same normalizer.
+
+## 4. Shared backbone and independent heads
+
+- `CandleEncoder`: project the four candle coordinates to `d_model`.
+- `TemporalEncoder`: project the 14 clock/session features.
+- Timeframe embedding: one embedding for M5 and one for M15.
+- Static H1/H4 context encoders with their own normalizers and clock features.
+- Causal pre-LN Transformer with sinusoidal positions, residual blocks, GELU feed-forward and dropout.
+- Task adapters: independent linear projections for the M5 and M15 token streams.
+- Task heads: independent K-component 4-D mixture densities. Each component has a location, a full Cholesky covariance and a mixture logit. The Gaussian family has 14 numbers per component; the Student-t family adds one degrees-of-freedom parameter.
+
+The shared parameters are the encoders, temporal projection, timeframe embedding and Transformer trunk. Adapters and heads are task-specific. Both task losses update the shared trunk, which is the intended transfer mechanism.
+
+## 5. Objective
 
 ```
-log p(u) = log p(a_u) - log sigmoid(a_u)
+L_task = mean -log p_task(target | inputs, H1, H4)
+       + crps_weight * mean CRPS_task
+L_total = 0.5 * L_M5 + 0.5 * L_M15
 ```
 
-per wick. The Jacobian is applied in `MixtureDensityHead.candle_space_log_prob`; training NLL is in standardized model coordinates, and candle-space NLL is an evaluation-only diagnostic.
+Each task term is normalized by its number of valid masked targets, so unequal M5/M15 block counts do not silently reweight a task. The CRPS weight is 0.10 and CRPS is the exact coordinate-wise Gaussian-mixture CRPS, not a sampled approximation. One optimizer and one scheduler step update the combined graph. The trainer probes both task gradients before the combined backward to report shared-gradient norms, their cosine and cross-head gradients. Cross-head gradients are exactly zero because the heads are disconnected except through the shared trunk; task imbalance is handled by equal task weights and normalized losses, not by a consistency loss.
 
-All four coordinates are standardized per axis with mean/std fit on the training M5 rows only. Every encoded resolution uses that same normalizer.
+## 6. Data contract
 
-## 3. Tensors
+- Current windows are labelled by target timestamps so that no target crosses a split boundary.
+- Weekday-only primary training and validation; raw weekend rows remain in the source and are not filled or synthesised.
+- Chronological train/validation/test boundaries come from the frozen data manifest; a 60-minute embargo separates splits.
+- Normalizers are fit only on each resolution's training rows. H1/H4 have their own normalizers.
+- The test split is sealed: no architecture selection, early stopping, calibration or threshold tuning reads it.
 
-Default research profile: `d_model=128`, 4 Transformer layers, 4 heads, `d_ff=384`, `K=4` mixture components, **1,493,752 trainable parameters**.
+## 7. Probability families
 
-| Name | Shape | Meaning |
-| --- | --- | --- |
-| `m5` | `(B, 192, 4)` | encoded M5 history ending at the last observed bar |
-| `m5_temporal` | `(B, 192, 14)` | clock/session features for those bars |
-| `m15` | `(B, 64, 4)` | M15 history strictly before the target parent |
-| `h1` | `(B, 32, 4)` | H1 history up to the last completed hour |
-| `h4` | `(B, 16, 4)` | H4 history up to the last completed 4-hour block |
-| `parent_enc` | `(B, 4)` | target M15 candle in model coordinates |
-| `children_enc` | `(B, 3, 4)` | target M5 children in model coordinates |
-| `state` | `(B, 128)` | fused last-token representation |
-| `parent` | `logits (B,K)`, `loc (B,K,4)`, `scale_tril (B,K,4,4)` | parent mixture |
-| `children[i]` | same mixture shapes, `i=0..2` | child step `i+1` mixture |
+### Gaussian mixture
 
-## 4. Encoders and backbone
+`K=4`, full covariance via `scale_tril = diag(softplus(raw_diag) + min_scale) + strictly_lower(raw)`. The diagonal floor prevents singular covariance. This is the current selected family after a pilot comparison.
 
-1. **Candle encoder:** `4 -> 128 -> GELU -> 128 -> LayerNorm`, shared by all resolutions and by the child decoder.
-2. **Temporal encoder:** `14 -> 128 -> GELU -> 128` followed by LayerNorm, added to candle embeddings.
-3. **Timeframe embedding:** learned vector per timeframe id `(M5=0, M15=1, H1=2, H4=3)`; added to every token.
-4. **Positions:** fixed sinusoidal encoding of position inside each context window.
-5. **M5 trunk:** 4 pre-LayerNorm causal Transformer blocks. Only the last token is used.
-6. **Context trunk:** 2 causal blocks shared by M15, H1 and H4; the last token of each is taken.
-7. **Fusion:** concatenate the four state vectors `(B, 4*d_model)`, LayerNorm, linear back to `d_model`, GELU.
+### Multivariate Student-t mixture
 
-Each block is `x + Dropout(Attention(LN(x)))`, then `x + Dropout(FFN(LN(x)))`, with `need_weights=False` and an additive causal mask.
-
-The optional X-Factor latent is disabled by default. When enabled, a diagonal Gaussian `q(z|state)` is sampled during training and the KL term is added to the loss.
-
-## 5. Heads
-
-### Parent head
-
-`LayerNorm -> Linear(128,128) -> GELU -> MixtureDensityHead(K=4)` over four coordinates. The mixture uses a softmax over component logits and a Cholesky factor per component:
+Each component uses the same Cholesky scale matrix and a learnable degrees-of-freedom parameter `df > 2.05`. The log density is
 
 ```
-scale_tril = [[softplus(a11)+min_scale, 0, 0, 0],
-              [a21, softplus(a22)+min_scale, 0, 0],
-              [a31, a32, softplus(a33)+min_scale, 0],
-              [a41, a42, a43, softplus(a44)+min_scale]]
+log N(x; mu, L L^T) - 0.5 * (df + D) * log1p(mahalanobis / df) + normalization(df)
 ```
 
-### Child decoder
+with the appropriate Student-t normalizer. Sampling uses a Gamma draw for the chi-square divisor. A numerical cap (`2.5`) is applied to the scale multiplier **only during diagnostic sampling**, never to the likelihood, to keep a single near-zero chi-square draw from producing a meaningless trillion-dollar diagnostic interval.
 
-The decoder receives token sequence `[state, parent, C1, C2]`; token `C3` is unnecessary because no fourth child is predicted. A learned step embedding distinguishes the four positions. Causal Transformer output at positions 1, 2 and 3 produces the mixtures for C1, C2 and C3.
+## 8. Validation and selection
 
-- Teacher forcing uses the actual parent and actual C1/C2 as prefix tokens.
-- Free running starts with `[state, parent]`, samples C1, appends it, samples C2, appends it, then samples C3.
-- The decoder is never conditioned on future children in either mode.
-
-## 6. Training objective
+Validation is one-step teacher-forced only. No free-running rollout training and no scheduled sampling are used. Checkpoint selection uses mean validation NLL:
 
 ```
-L = 1.0*L_parent + 1.0*L_child + 0.5*L_aggregate + 0.25*L_consistency [+ beta*KL]
+score = 0.5 * (NLL_M5 + NLL_M15)
 ```
 
-- `L_parent`: mean negative log-likelihood of the actual M15 candle under the parent mixture.
-- `L_child`: mean over the three steps of the child mixture NLL.
-- `L_aggregate`: decode each child **mixture mean** with the actual preceding close, aggregate with real OHLC rules, and compare `log` prices to the actual parent with SmoothL1 (`beta=0.01`).
-- `L_consistency`: compare the same child aggregate to the **predicted** parent mean, so parent and child heads cannot drift apart. This is the path by which the parent prediction influences the child loss.
-- `KL`: only when X-Factor is enabled.
+NLL is the proper likelihood objective, is stable under rare tail draws, and is measured on the selection subset only. Sample CRPS, exact encoded CRPS, coverage, width and PIT are reported for diagnosis, not used to pick the checkpoint. The earlier combined sample-CRPS/coverage score was rejected after a rare wick draw selected an early, worse-likelihood checkpoint.
 
-Gradients from the aggregate and consistency terms flow through the decoded mixture means into both heads and the shared backbone.
+Validation is split chronologically into selection, calibration_fit and calibration_assess target sets with zero target overlap. Checkpoint selection uses only selection; calibration factors are fitted only on calibration_fit and assessed only on calibration_assess. The test split remains sealed.
 
-## 7. Sampling and coherence projection
+## 9. Covariance calibration
 
-1. Encode the latest aligned context and produce the parent mixture.
-2. Sample `S` parent coordinates (`S=32` by default), inverse-normalize, decode to prices with the last actual M15 close.
-3. Expand the state to `S` rows. For step 1..3: build the token prefix, get the mixture, sample one coordinate vector per row, inverse-normalize, decode with the previous child's close, append.
-4. Aggregate raw children and record the mean absolute log gap to the sampled parent.
-5. Apply `project_children_to_parent`: clamp every price into `[parent.low, parent.high]`, force child 1 open to parent open, child 3 close to parent close, repair wick ordering, and place the maximum high/minimum low on the parent extremes.
-6. Assert the projected scenarios satisfy the hierarchy and expose `raw_aggregation_gap`, `projected_max_gap`, `coherence_projection` and `seed` in diagnostics.
+Calibration is fitted on calibration_fit and assessed on calibration_assess. It is mean-preserving: component locations and mixture weights are unchanged, while each Cholesky row is multiplied by a per-coordinate factor. If the original covariance is Sigma = L L^T and D = diag(factors), the calibrated covariance is D Sigma D. This preserves positive-definite Cholesky structure but intentionally changes marginal scales and correlations, so joint scores are recomputed rather than assumed.
 
-The projection guarantees consistency. It is **not** a probabilistic correction; the raw gap measures how often it was needed and how large the distortion was.
+The earlier affine variant also scaled component locations about the mixture mean. It made a coordinate-wise affine transform mathematically exact but degraded held-out NLL substantially on both seeds, so it was rejected. Scale-only calibration improved assessment NLL and exact CRPS for both seeds and raised marginal coverage@90 to about 0.90. It does not make the joint 90% region calibrated (about 0.72), and close coverage remains about 0.82-0.86. Factors are frozen per run; they are not fitted on test.
 
-## 8. Splits and leakage
+## 10. Historical hierarchy (obsolete)
 
-Candidate samples are indexed by the first child's M5 bar. The target timestamp is the first child timestamp. Boundaries are computed from target timestamps and enforced with a 60-minute embargo. Context windows must lie entirely before the target. M15 context stops before the parent; H1/H4 use only the last bar whose close (`open + interval`) is at or before the target start. The normalizer is fit on M5 rows earlier than the training boundary and then frozen for all splits and resolutions. `leakage_check` asserts zero H1/H4 bars with a close after the target in every split.
-
-## 9. Inference payloads
-
-`POST /v1/forecast`:
-
-```json
-{
-  "m5": [{"timestamp": "2025-01-01T00:00:00Z", "open": 2650.1, "high": 2651.0, "low": 2649.5, "close": 2650.6}],
-  "scenarios": 32,
-  "seed": 7
-}
-```
-
-Response: `as_of`, `parent_distribution` (mixture-mean `expected` candle, `dominant_component` diagnostic, and q05/q50/q95), `scenarios` (each with parent, three children and `coherent`), `diagnostics`, `forecast_id`, `model_version`, `disclaimer`. The mixture mean is the mathematical expectation; when low-weight components are far from the data it can be a poor point estimate, so both views are returned.
-
-`POST /v1/actual`:
-
-```json
-{"forecast_id": "...", "candles": [{"timestamp": "...", "open": 1, "high": 2, "low": 0.5, "close": 1.5}]}
-```
-
-Exactly three realized M5 children are required. They are aggregated into the actual parent, the scenario-ensemble mean is scored with MAE per coordinate, and the evaluation is appended to the forecast log. This is a point error of the ensemble mean, not a probabilistic score.
-
-Failure modes: 422 for malformed candles, invalid OHLC, non-5-minute intervals, insufficient or unaligned history; 404 for unknown forecast ids; 503 when the checkpoint is missing.
-
-## 10. Service and monitoring
-
-FastAPI loads the checkpoint lazily. Every forecast is stored as an append-only JSONL record with a content hash. `PredictionLog.evaluate_forecast` refuses to overwrite a prior evaluation, writes a separate evaluation record, and `monitoring/drift.py` computes PSI/KS diagnostics against a reference window. Drift signals are descriptive; they never retrain or promote a model automatically.
+The `olm/models/olm.py` parent-child implementation and the hierarchy docs/checkpoints are retained only as research history. Its M5 decoder was conditioned on a completed M15 parent, which supplied future information to the child and makes its M5 results unsuitable as evidence for clean independent M5 skill. Do not use that checkpoint for the current model claims.

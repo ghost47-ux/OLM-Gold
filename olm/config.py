@@ -94,8 +94,10 @@ class TrainingConfig:
     checkpoint_dir: str = 'artifacts/checkpoints'
     run_dir: str = 'artifacts/runs'
     log_every: int = 20
+    checkpoint_every_steps: int = 0
     eval_samples: int = 8
     day_balance: bool = True
+    weekday_only: bool = False
     device: str = 'auto'
 
 

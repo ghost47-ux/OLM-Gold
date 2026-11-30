@@ -1,176 +1,135 @@
 # Training Guide
 
+This guide covers the current independent M5/M15 multi-task OLM. The old hierarchy CLI is retained only for audit history.
+
 ## 1. Environment
 
-```powershell
-py -3.13 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-.\.venv\Scripts\python.exe -m olm verify-environment --json
-```
+    py -3.13 -m venv .venv
+    .\.venv\Scripts\python.exe -m pip install --upgrade pip
+    .\.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+    .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+    .\.venv\Scripts\python.exe -m olm verify-environment --json
 
-Python 3.13, CPU-only PyTorch, numpy, pandas, pyarrow, duckdb, FastAPI, uvicorn, pydantic, PyYAML, requests, python-dotenv, pytest. `requirements-optional.txt` adds MLflow, Optuna and psutil but nothing in the core path depends on them.
+CPU PyTorch is supported. The primary run used four threads; the benchmark used two.
 
-## 2. Choose a data source
+## 2. Data and coverage
 
-### Synthetic (offline, labeled)
+The frozen manifest is data/manifests/prepared_XAU_USD.json. Raw staged rows after the frozen boundaries:
 
-```powershell
-.\.venv\Scripts\python.exe -m olm prepare-datasets --source synthetic --synthetic-days 90 --data-root artifacts/synth90 --json
-```
+- M5: 172,304 train / 36,465 validation / 36,465 test
+- M15: 57,791 / 12,156 / 12,155
 
-This writes `XAUUSD_synthetic_{1min,5min,15min,1h,4h}.parquet` plus a prepared manifest. The source is recorded as `synthetic`; it is not market history.
+Weekday rows are M5 157,647 / 26,112 / 26,097 and M15 52,707 / 8,704 / 8,699. Weekend raw rows are retained; they are not filled, interpolated or synthesized. The primary model is weekday-only. Weekend-open prediction is not implemented in this experiment.
 
-### Provider data
+The dense target audit is authoritative at artifacts/multitask_dense/data_audit.json:
 
-1. Create `.env` from `.env.example` and add rotated `TWELVE_DATA_API_KEY_1..7`.
-2. Probe credentials and the instrument (cheap, no bulk retention):
+- M5: 5,250 train blocks / 156,710 targets; 817 / 26,112 validation; 816 / 26,097 test.
+- M15: 3,430 / 52,394; 545 / 8,704; 545 / 8,699.
+- Duplicate targets: 0.
+- Train coverage: 99.406% M5, 99.408% M15. The only exclusions are 936 M5 and 312 M15 targets with insufficient historical context. Validation/test coverage is 100%.
 
-```powershell
-.\.venv\Scripts\python.exe -m olm verify-provider --symbol XAU/USD --interval 5min --json
-```
+Provider-sourced training requires the authorization gate in .env (never committed):
 
-3. Inspect a network-free download plan. `end` is exclusive; the planner subtracts one interval from the provider request so it never stores the still-forming candle:
+    TD_MODEL_TRAINING_APPROVED=true
 
-```powershell
-.\.venv\Scripts\python.exe -m olm download-history --dry-run --start 2024-01-01 --end 2026-12-31 --intervals 1min 5min 15min 1h 4h --concurrency 4 --json
-```
+The CLI raises PermissionError for non-synthetic data when the gate is false. The manifest must record synthetic: false and source: twelvedata for real training. Do not bypass the gate.
 
-4. After written retention permission, set `TD_DATA_RETENTION_APPROVED=true` and run without `--dry-run`. The download is resumable; completed windows are tracked in `manifests/ingest_*.json`.
-5. Validate and inspect:
+## 3. Prepare
 
-```powershell
-.\.venv\Scripts\python.exe -m olm validate-data --source twelvedata --json
-.\.venv\Scripts\python.exe -m olm inspect-data --source twelvedata --json
-```
+    $env:PYTHONPATH = "."
+    .\.venv\Scripts\python.exe -m olm.multitask.cli prepare --data-root data --out-root artifacts/multitask_dense --train-stride 8 --val-stride 0
 
-6. After written training permission, set `TD_MODEL_TRAINING_APPROVED=true`.
+The audit records raw, weekday and dense-block counts. The train stride controls context sampling, not whether a target is trained: dense blocks cover every eligible weekday target once. Adjacent blocks may share context; they never share a target.
 
-Bulk retention and provider-data training are blocked by default. Do not enable a gate without actual permission. In this checkout the backfill is complete and `TD_DATA_RETENTION_APPROVED=true`, but `TD_MODEL_TRAINING_APPROVED=false`; no real-data optimization has been run.
+## 4. Dense geometry
 
-## 3. Prepare tensors
+Defaults:
 
-```powershell
-.\.venv\Scripts\python.exe -m olm prepare-datasets --source twelvedata --json
-```
+    M5 window 32, M15 window 16
+    H1 context 32, H4 context 16
+    d_model 128, layers 4, heads 4, d_ff 384
+    4 mixture components, full Cholesky covariance, min_scale 0.05
+    M5 batch 32, M15 batch 21, eval batch 128, eval samples 128
 
-Outputs split sizes, boundaries, temporal feature names, normalizer statistics, a normalizer content hash and a leakage check. The corrected 90-day synthetic fixture yields **5,857 train / 1,251 validation / 1,252 test** samples (the counts are lower than the pre-fix 5,868/1,253/1,254 because the H1/H4 close-before-target rule rejects a few boundary samples). Exact counts depend on gaps, alignment and history.
+A dense block of L targets starting at s consumes inputs s-1 .. s+L-2 and predicts s .. s+L-1. The shift is exactly one candle. A final partial block is padded and masked, never filled with invented candles. H1/H4 context is indexed at the block's first input timestamp and is frozen for the block.
 
-The staged real 2024-2026 Twelve Data dataset prepares as **56,709 train / 12,153 validation / 12,154 test**. Its boundaries are frozen at `2026-03-18 01:45Z` (train end) and `2026-07-22 18:45Z` (validation end), with a 60-minute embargo. The split boundary uses the candidate timestamp universe before the exact-child-timestamp filter, so removing malformed windows cannot move the test period. The final test partition is unchanged at 12,154 samples and has not been used for development decisions.
+## 5. Train from a fresh initialization
 
-## 4. Train
+    .\.venv\Scripts\python.exe -m olm.multitask.cli train --data-root data --out-root artifacts/multitask_dense --run-name dense_seed7 --train-stride 8 --epochs 8 --patience 99 --family gaussian --covariance full --min-scale 0.05 --lr 0.0001 --warmup-steps 300 --min-lr-ratio 0.05 --grad-clip 50 --batch-size 32 --m15-batch-size 21 --eval-batch-size 128 --eval-samples 128 --crps-weight 0.10 --log-every 20 --diag-every 50 --checkpoint-every-steps 165 --threads 4 --seed 7
 
-```powershell
-.\.venv\Scripts\python.exe -m olm train --source synthetic --data-root artifacts/synth90 --epochs 12 --batch-size 64 --threads 4 --num-workers 0 --run-name synth90 --json
-```
+The run writes into artifacts/multitask_dense/runs/dense_seed7-<timestamp>/. The primary seed is 7; seed 11 is the replication. Do not silently resume an old checkpoint after an objective or data-contract change. To resume deliberately:
 
-Useful flags:
+    .\.venv\Scripts\python.exe -m olm.multitask.cli train ... --resume-from artifacts/multitask_dense/runs/<run>/checkpoints/last.pt
 
-| Flag | Effect |
-| --- | --- |
-| `--epochs` | Override configured epochs |
-| `--max-steps` | Stop after N optimizer steps (smoke tests) |
-| `--batch-size` | Override batch size |
-| `--lr` | Override learning rate |
-| `--no-context` | M5-only ablation (changes model input width) |
-| `--resume PATH` | Resume model, optimizer, scheduler, epoch and best validation |
-| `--device cpu` | Explicit device; `auto` resolves to CPU here |
-| `--threads N` | PyTorch CPU threads; benchmark before choosing |
-| `--num-workers N` | DataLoader processes; 0 is usually best on Windows for this small dataset |
-| `--parent-teacher-forcing P` | Probability of feeding the actual parent to the child decoder; 1.0 is full teacher forcing, lower values expose predicted-parent errors |
-| `--no-day-balance` | Disable inverse-weekday sampling and use uniform shuffled windows |
-| `--skip-validation` | Skip per-frame validation (not recommended for provider data) |
+### Loss and optimizer
 
-Run outputs:
+    L_task = mean(-log p_task(target | inputs, H1, H4)) + crps_weight * mean(CRPS_task)
+    L_total = 0.5 * L_M5 + 0.5 * L_M15
 
-```
-artifacts/runs/<run-name>-<utc>-<id>/run.json
-artifacts/runs/<run-name>-<utc>-<id>/metrics.jsonl       # one row per epoch
-artifacts/runs/<run-name>-<utc>-<id>/batches.jsonl       # one row per optimizer step
-artifacts/runs/<run-name>-<utc>-<id>/status.json         # atomic latest-state snapshot
-artifacts/runs/<run-name>-<utc>-<id>/learning_curves.svg # 2x2 training/validation curves
-artifacts/checkpoints/<run-name>-<utc>-<id>_best.pt
-artifacts/checkpoints/<run-name>-<utc>-<id>_last.pt
-```
+Each task term is normalized by its valid target count. One AdamW optimizer and one scheduler update the shared trunk and both heads. Every step performs both task forwards and backward through the shared graph; there is no separate M5/M15 model, no parent future conditioning and no consistency loss. The exact coordinate-wise Gaussian-mixture CRPS is used in training; crps_weight is 0.10.
 
-Every batch row records total/parent/child/aggregate/consistency/KL losses, learning rate, gradient norm, batch size and samples/second. Every epoch row records the same losses plus validation price, calibration and baseline metrics. `status.json` is replaced atomically after each batch, so a monitor never observes a half-written file. The SVG is regenerated at each epoch and never aborts training if rendering fails.
+### Gradient policy
 
-```powershell
-.\.venv\Scripts\python.exe -m olm monitor --json
-.\.venv\Scripts\python.exe -m olm monitor --run-dir artifacts/runs/<run-name>-<utc>-<id>
-```
+Raw norms are logged before clipping. The primary run used threshold 50.0 and clipped 5 / 1,320 steps (0.379%). This is occasional safety, not the training mechanism. Monitor raw_grad_norm, shared_grad_cosine, per-head and per-task shared norms in batches.jsonl. The observed mean cosine is about 0.009, so the two tasks are weakly coupled through the trunk; they are not identical objectives.
 
-Validation runs after every epoch; early stopping uses `patience` and `min_delta`. Checkpoints are complete: model, optimizer, scheduler, epoch, global step, config, normalizer, dataset metadata and best validation. The old 12-epoch synthetic checkpoint is invalid because it was trained with H1/H4 lookahead; do not resume it. Start any new run from fresh initialization.
+## 6. Validation, selection and sealed test
 
-Resume is supported only for a checkpoint that is known-good under the current leakage and child-alignment rules:
+Validation is split chronologically into disjoint target sets: selection (checkpoint choice), calibration_fit (factor fitting), calibration_assess (factor report). Counts:
 
-```powershell
-.\.venv\Scripts\python.exe -m olm train --source synthetic --data-root artifacts/synth90 --resume artifacts/checkpoints/<run>_last.pt --epochs 12 --run-name synth90_resume --json
-```
+- M5: 13,055 / 7,840 / 5,217 targets; 0 target overlap.
+- M15: 4,341 / 2,624 / 1,739 targets; 0 target overlap.
 
-## 5. Evaluate
+Checkpoint selection uses mean validation NLL on selection only:
 
-```powershell
-.\.venv\Scripts\python.exe -m olm evaluate ^
-  --source synthetic --data-root artifacts/synth90 ^
-  --checkpoint artifacts/checkpoints/<run>_best.pt ^
-  --split test --samples 64 --folds 4 ^
-  --report artifacts/reports/eval_synth90.md --json
-```
+    score = 0.5 * (NLL_M5 + NLL_M15)
 
-The evaluator refuses a checkpoint whose normalizer does not match the rebuilt dataset. It reports:
+The old sample-CRPS/coverage score was rejected because rare wick draws could select an early, worse-likelihood checkpoint. Sample CRPS remains a diagnostic; exact encoded CRPS is the primary probabilistic score.
 
-- Parent and child MAE, normalized MAE, body/wick/range error.
-- Model-space parent/child NLL (training objective coordinates).
-- CRPS and 50/90% empirical coverage from scenario samples.
-- Aggregation log error between predicted child means and the actual parent.
-- Persistence baselines and training-only AR(1) baselines. Parent AR(1) is one-step. Child AR(1) is a recursive M5 baseline: each predicted candle becomes the next state, so it is deliberately not teacher-forced.
-- Free-running three-child metrics, clearly separated from teacher-forced metrics.
-- Optional sequential block metrics (`--folds`), with an explicit note that the model is not retrained per block.
+Evaluate raw validation:
 
-Teacher-forced child metrics condition on the actual parent and actual earlier children. They are not scenario quality. Free-running metrics condition only on the predicted parent and start from the last observed M5 close.
+    .\.venv\Scripts\python.exe -m olm.multitask.cli evaluate --data-root data --checkpoint artifacts/multitask_dense/runs/<run>/checkpoints/best.pt --split val --partition calibration_assess --eval-samples 256 --threads 4
 
-## 6. Baseline and experiment hygiene
+The CLI only accepts --split val. The test split is sealed; do not evaluate it until architecture, probability family, selection metric and calibration are frozen.
 
-```powershell
-.\.venv\Scripts\python.exe -m olm benchmark --source synthetic --data-root artifacts/synth90 --json
-.\.venv\Scripts\python.exe -m olm experiment list --json
-.\.venv\Scripts\python.exe -m olm experiment show <run-id> --json
-```
+## 7. Probability calibration
 
-`evaluate` reports persistence and AR(1) MAE beside model MAE. AR(1) parameters are fitted only on contiguous training-split pairs and are never learned by the network. `benchmark --no-update` measures forward/backward throughput without an optimizer step; it is a hardware benchmark, not a training run. `--no-context` trains a genuine M5-only ablation, but it must be trained separately; wrapping a context model would be invalid.
+Per-coordinate covariance factors are fitted on calibration_fit only and assessed on calibration_assess only. The transform is mean-preserving: component locations are unchanged, and each Cholesky row is multiplied by its coordinate factor, giving covariance D Sigma D. This preserves positive-definite Cholesky structure but intentionally changes marginal scales and correlations; joint scores are recomputed on the assessment block.
 
-Compare runs only on the same split, normalizer, context lengths and temporal configuration. The champion registry requires configured metrics to be present and finite, a minimum test sample count and a minimum improvement over the primary metric.
+    .\.venv\Scripts\python.exe -m olm.multitask.calibration --checkpoint artifacts/multitask_dense/runs/<run>/checkpoints/best.pt --out artifacts/multitask_dense/runs/<run>/calibration.json --eval-samples 256 --threads 4
 
-### Weekend sessions and day balancing
+The utility chooses one factor per OHLC coordinate from a small grid by coverage error, weighting 90% coverage first and 50% second, and reports before/after NLL, CRPS, coverage and per-coordinate coverage. Seed 7 factors are M5 [2.3, 0.7, 0.7, 0.9] and M15 [2.0, 0.8, 0.8, 1.0]. Assessment NLL and exact CRPS both improve; aggregate coverage@90 is about 0.90. Per-coordinate close coverage remains about 0.82 M5 / 0.86 M15, and joint 90% coverage is about 0.72, not 0.90.
 
-The real provider feed contains full Saturday/Sunday M5 sessions from **2025-04-26 00:00Z** onward; earlier weekends are sparse. Weekend candles are genuinely thinner (mean M5 range 0.7242 versus 3.0862 on weekdays) and are retained as observed, not deleted or filled. Because the chronological split leaves weekends at **8.2% of train** but **about 28.4% of validation/test**, `day_balance: true` samples training weekdays with inverse frequency over the UTC weekday. Missing weekdays get zero weight; validation and test loaders are not resampled. Disable it with `--no-day-balance` for an ablation, and report both results if you compare them.
+An affine variant that also scaled component locations about the mixture mean was tested and rejected: it degraded held-out NLL without improving coverage. Do not fit calibration on test and do not reuse assess to tune factors.
 
-## 7. Forecast
+## 8. Outputs
 
-```powershell
-.\.venv\Scripts\python.exe -m olm forecast ^
-  --source synthetic --data-root artifacts/synth90 ^
-  --checkpoint artifacts/checkpoints/<run>_best.pt ^
-  --scenarios 32 --seed 1 ^
-  --out artifacts/reports/forecast_synth90.json --json
-```
+    artifacts/multitask_dense/
+      data_audit.json
+      runs/<run-name>-<timestamp>/
+        batches.jsonl
+        train_epochs.jsonl
+        validation.jsonl
+        status.json
+        summary.json
+        learning_curves.svg
+        calibration.json
+        checkpoints/best.pt, last.pt, epoch_XX.pt
+        evaluation_calibration_assess.json
 
-Forecasts are logged to `artifacts/predictions/predictions.jsonl`. The diagnostics include raw and projected aggregation gaps, seed, scenario count and model version. Verify the raw gap before trusting scenarios; a large gap means the projection is doing heavy lifting.
+status.json is written atomically and may briefly be unavailable on Windows. Read batches.jsonl or validation.jsonl for progress. Learning curves are dependency-free SVG. The best checkpoint is selected by mean validation NLL, not by the final epoch automatically.
 
-## 8. Troubleshooting
+## 9. Tests
 
-| Symptom | Likely cause / action |
-| --- | --- |
-| `no market data found` | No staged provider files and no synthetic files; prepare or download first. |
-| `authorization gate ... is false` | Retention/training gate not enabled; enable only with permission. |
-| `history is too short or not aligned` | Need full M5/M15/H1/H4 context; supply more history or check alignment. |
-| `checkpoint normalizer does not match` | Rebuilt data or config differs from training; rebuild with the training config. |
-| `temporal feature width ... does not match` | Temporal config at inference differs; reproduce training config. |
-| Validation loss rises while training falls | Overfitting; use early stopping, more data, or a small dropout after re-measuring CPU cost. |
-| Very slow steps | Check `docs/CPU_OPTIMIZATION.md`; verify dropout is 0 in the CPU profile. |
+    .\.venv\Scripts\python.exe -m pytest tests\test_multitask.py -q
+    .\.venv\Scripts\python.exe -m pytest -q
 
-## 9. What not to infer
+The multitask suite covers next-candle shift, absence of a parent key, weekday filtering, causal-prefix isolation, dense coverage and duplicate detection, positive-support wicks, CRPS against a closed form, probability normalization, gradient isolation, calibration disjointness, checkpoint config and reconstruction. Run the full offline suite before publishing metrics.
 
-A lower training loss does not prove forecast skill. Synthetic metrics show the implementation learns the synthetic generator; they say nothing about gold. Real-data results require licensed data, a clean chronological evaluation and a documented backtest that includes costs.
+## 10. Current limitations
+
+- Aggregate marginal coverage is calibrated, but the joint region is not; close coverage is weak.
+- Sample CRPS is heavy-tailed; exact encoded CRPS is stable and primary.
+- Seed variance is real, especially M5. Two seeds are reported; this is not a large sweep.
+- Component-weight collapse and occasionally high covariance condition numbers remain.
+- CPU training is practical at this scale but not for large-scale pretraining.
+- The model is research software, not a trading system; it does not place orders and no economic edge is claimed.

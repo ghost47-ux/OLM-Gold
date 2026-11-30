@@ -169,6 +169,22 @@ class OLMDataset(Dataset):
     def __len__(self) -> int:
         return int(len(self.indices))
 
+    def subset(self, keep: np.ndarray, name: str | None = None) -> 'OLMDataset':
+        """Return a filtered view without touching the underlying market arrays."""
+        mask = np.asarray(keep, dtype=bool)
+        if mask.shape != (len(self),):
+            raise ValueError(f'subset mask must have shape {(len(self),)}, got {mask.shape}')
+        targets = {key: np.asarray(value)[mask] for key, value in self.targets.items()}
+        return OLMDataset(
+            self.arrays, self.indices[mask], targets, self.config, name or self.split_name
+        )
+
+    def select_weekdays(self) -> 'OLMDataset':
+        """Keep Monday-Friday UTC targets only; used for explicit weekday-only runs."""
+        target_ts = self.targets['target_ts'].astype('datetime64[s]')
+        dow = (target_ts.astype('datetime64[D]').astype(np.int64) + 3) % 7
+        return self.subset(dow < 5, f'{self.split_name}:weekdays')
+
     def __getitem__(self, item: int) -> dict[str, torch.Tensor]:
         i = int(self.indices[item])
         p15 = int(self.targets['p15'][item])
