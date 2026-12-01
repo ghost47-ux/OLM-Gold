@@ -20,7 +20,7 @@ Training uses one shared backbone and two independent mixture-density heads:
 L_total = 0.5 * L_M5 + 0.5 * L_M15
 ```
 
-Each task term is normalized by its valid target count and includes a 0.10-weight exact CRPS auxiliary. Both losses backpropagate through the same parameters and are applied by one AdamW optimizer step. M5 and M15 are separate historical streams, not separate models, and every parallel task batch improves the same shared OLM.
+Each task term is normalized by its valid target count. The Gaussian reference uses a 0.10-weight exact CRPS auxiliary; the structured head trains on its factorized likelihood only. Both losses backpropagate through the same parameters and are applied by one AdamW optimizer step. M5 and M15 are separate historical streams, not separate models, and every parallel task batch improves the same shared OLM.
 
 ## Correct teacher forcing
 
@@ -44,13 +44,15 @@ u = ln(H / max(O, C))
 d = ln(min(O, C) / L)
 ```
 
-`u` and `d` are non-negative; they are mapped to unconstrained coordinates with an inverse-softplus. The mapping is invertible and the wick Jacobian is available for candle-space likelihood diagnostics. Each resolution is standardized with a normalizer fitted **only** on its own training split.
+`u` and `d` are non-negative. The Gaussian reference maps them to unconstrained coordinates with an inverse-softplus and includes the corresponding Jacobian in its encoded likelihood. The structured head models raw `u,d` directly with a hurdle-Gamma density and applies no wick Jacobian. Each resolution is standardized with a normalizer fitted **only** on its own training split.
 
 ## What is implemented
 
 - `olm/multitask/`: the current model, dataset, trainer, evaluation and CLI.
 - One shared pre-LN causal Transformer, timeframe embedding, static point-in-time H1/H4 context tokens, task adapters and independent M5/M15 mixture heads.
 - Gaussian and multivariate Student-t mixture heads with Cholesky covariance, four components, a positive scale floor and a diagnostic cap on Student-t sampling tails.
+- Structured signed + hurdle-Gamma head: full-covariance bivariate Gaussian mixture for `(g,b)`, exact-zero hurdle plus conditional Gamma mixtures for positive `u,d`, and no softplus Jacobian.
+- Mean-preserving validation calibration for both heads, including Gamma shape/rate calibration that leaves the wick mean unchanged.
 - One optimizer, one scheduler, combined multi-task backward pass, gradient-conflict probes, per-task head gradients, raw/clipped gradient logging.
 - Chronological splits with a 60-minute embargo, weekday-only primary training/validation and a sealed test partition.
 - Validation-only one-step teacher forcing. No free-running rollout training and no scheduled sampling in the current experiment.
@@ -76,23 +78,36 @@ $env:PYTHONPATH = "."
 .\.venv\Scripts\python.exe -m olm.multitask.cli prepare --data-root data --out-root artifacts/multitask_dense --train-stride 8
 ```
 
-Train the current model from a fresh initialization:
+Train the Gaussian reference from a fresh initialization:
 
 ```powershell
 .\.venv\Scripts\python.exe -m olm.multitask.cli train `
-  --data-root data --out-root artifacts/multitask_dense --run-name dense_seed7 `
-  --train-stride 8 --epochs 8 --family gaussian --covariance full `
-  --min-scale 0.05 --lr 0.0001 --warmup-steps 300 --min-lr-ratio 0.05 --grad-clip 50 `
-  --batch-size 32 --m15-batch-size 21 --eval-batch-size 128 --eval-samples 128 `
+  --data-root data --out-root artifacts/multitask_corrected --run-name gauss_seed7 `
+  --train-stride 8 --epochs 8 --head-type gaussian --components 4 --covariance full `
+  --min-scale 0.05 --lr 0.0001 --warmup-steps 300 --min-lr-ratio 0.05 --grad-clip 5 `
+  --batch-size 32 --m15-batch-size 16 --eval-batch-size 128 --eval-samples 256 `
   --crps-weight 0.10 --log-every 20 --diag-every 50 --checkpoint-every-steps 165 `
   --threads 4 --seed 7
+```
+
+Train the structured signed + hurdle-Gamma model (required architecture):
+
+```powershell
+.\.venv\Scripts\python.exe -m olm.multitask.cli train `
+  --data-root data --out-root artifacts/multitask_corrected --run-name struct_seed11 `
+  --train-stride 8 --epochs 8 --head-type structured `
+  --signed-components 4 --wick-components 2 --signed-min-scale 1e-4 --crps-weight 0 `
+  --lr 0.0001 --warmup-steps 300 --min-lr-ratio 0.05 --grad-clip 5 `
+  --batch-size 32 --m15-batch-size 16 --eval-batch-size 128 --eval-samples 256 `
+  --log-every 20 --diag-every 50 --checkpoint-every-steps 165 `
+  --threads 4 --seed 11
 ```
 
 Evaluate validation only (the test split is deliberately sealed):
 
 ```powershell
 .\.venv\Scripts\python.exe -m olm.multitask.cli evaluate `
-  --data-root data --checkpoint artifacts/multitask_dense/runs/.../checkpoints/best.pt `
+  --data-root data --checkpoint artifacts/multitask_corrected/runs/.../checkpoints/best.pt `
   --split val --partition calibration_assess --eval-samples 256
 ```
 
@@ -100,17 +115,17 @@ Apply the frozen validation calibration when evaluating that checkpoint:
 
 ```powershell
 .\.venv\Scripts\python.exe -m olm.multitask.cli evaluate `
-  --data-root data --checkpoint artifacts/multitask_dense/runs/.../checkpoints/best.pt `
+  --data-root data --checkpoint artifacts/multitask_corrected/runs/.../checkpoints/best.pt `
   --split val --partition calibration_assess --eval-samples 256 `
-  --calibration artifacts/multitask_dense/runs/.../calibration.json
+  --calibration artifacts/reports/calibration_<run>_only.json
 ```
 
 Fit validation-only per-coordinate covariance factors on calibration_fit (no test data):
 
 ```powershell
-.\.venv\Scripts\python.exe -m olm.multitask.calibration `
-  --checkpoint artifacts/multitask_dense/runs/.../checkpoints/best.pt `
-  --out artifacts/multitask_dense/runs/.../calibration.json --eval-samples 256 --threads 4
+.\.venv\Scripts\python.exe scripts/calibrate.py `
+  --checkpoint artifacts/multitask_corrected/runs/.../checkpoints/best.pt `
+  --out artifacts/reports/calibration_<run>.json
 ```
 
 Benchmark CPU batch sizes:
@@ -132,17 +147,44 @@ The benchmark and training commands write their measured evidence to `artifacts/
 
 ## Current evidence
 
-These are development results, not a claim of market skill. The current model is one shared backbone with independent M5 and M15 heads, **747,896 parameters**. The predeclared primary run is seed 7, 8 epochs, 1,320 steps, batch 32 (M5) / 21 (M15), LR `1e-4` with 300 warmup steps, cosine decay to 5%, gradient clip 50, `crps_weight=0.10`, full covariance.
+These are development results, not a claim of market skill. The corrected primary pair is seed 11: one shared backbone, M5/M15 heads, 8 epochs, 1,320 steps, context 32/16, batch 32/16, LR `1e-4` with 300 warmup and cosine decay to 5%, gradient clip **5.0**, 256 evaluation samples. The Gaussian reference has **747,896** parameters; the structured signed + hurdle-Gamma head has **809,548**.
 
-- Selection (mean validation NLL, 128 samples): M5 **11.087**, M15 **9.015**, mean **10.051**. The same checkpoint on the disjoint assessment blocks: M5 MAE **1.635** vs persistence **1.707** and AR(1) **1.646**; M15 MAE **2.690** vs persistence **2.910** and AR(1) **2.736**. Exact encoded CRPS: M5 **0.511**, M15 **0.443**.
-- Paired moving-block bootstrap (400 resamples) on those assessment blocks: M5 minus persistence **-0.0718** (95% CI **-0.0765, -0.0673**), minus AR(1) **-0.0108** (**-0.0140, -0.0078**); M15 minus persistence **-0.2202** (**-0.2358, -0.2064**), minus AR(1) **-0.0463** (**-0.0571, -0.0364**). The intervals exclude zero on these blocks, but the point margins are small and this is not an economic-skill claim. Energy score is **2.497 / 4.199**; log-price variogram score is **4.31e-6 / 1.13e-5** (lower is better).
-- Calibration is fitted on `calibration_fit` only and assessed on `calibration_assess` only. Mean-preserving covariance factors are M5 `[2.3, 0.7, 0.7, 0.9]` and M15 `[2.0, 0.8, 0.8, 1.0]`. Assessment NLL improves from **12.341 to 12.054** (M5) and **10.167 to 9.652** (M15); exact CRPS from **0.517 to 0.511** and **0.447 to 0.443**. Coverage@90 goes from **0.849 to 0.902** (M5) and **0.851 to 0.901** (M15); joint 90% coverage is **0.723 / 0.719**, not a 90% joint region. Close coverage remains weak: M5 close **0.819**, M15 close **0.859**. Coverage@50 is **0.517 / 0.494**.
-- Sample-based CRPS is tail-sensitive and is not used for selection: on the raw selection set it averages **2.592 / 2.769**, while exact encoded CRPS is **0.502 / 0.463**. The exact coordinate-wise mixture CRPS is the reported probabilistic score; sample tails are retained as a diagnostic.
-- Replication seed 11 (same architecture/data, fresh initialization): selection mean NLL **9.735** (M5 **10.475**, M15 **8.996**), calibrated assessment mean NLL **10.252**; M5/M15 MAE **1.642 / 2.680**, exact encoded CRPS **0.504 / 0.444**. Seed variance is real, especially in M5; the primary seed was not swapped after seeing this.
-- Controlled epoch-4 ablations: full covariance + CRPS gives mean NLL **10.138**; diagonal covariance **10.153**; NLL-only **10.250**. At the same budget, exact encoded CRPS is **0.502/0.465** (full+CRPS), **0.505/0.466** (diagonal), **0.504/0.467** (NLL-only). Full covariance and the CRPS term are retained, but the differences are small; this is not evidence of a large effect.
-- Gradient diagnostics for the primary run: mean raw norm **5.66**, max **181.72**; **5 / 1,320** steps reached the clip threshold (**0.379%**), so clipping is occasional safety rather than the training mechanism. Mean shared-task cosine is **0.009**. Component weights still concentrate (max weight about **0.80**, entropy about **0.90-1.00**), and some full covariances remain ill-conditioned (max condition number about **53**). These are open limitations, not fixed.
-- Tests: **80 passed** in the full offline suite; the 19-test multitask suite covers leakage, causal masking, exact one-candle shift, dense coverage/duplicates, probability normalization, CRPS, reconstruction, gradients, calibration disjointness and checkpoint config.
-- Frozen evidence is collected in `artifacts/multitask_dense/final_summary.json` by `scripts/collect_final.py`. Primary checkpoint SHA256 `56A350E40E95860A9F04560FCD3DB3DE96B11FA24CBA8B1DA99A65DAAAF5D528`; replication checkpoint SHA256 `51FC22212F152D54EE1DD9E8E651E30E274DD08E82BD6E8FC904BCFE78305C9D`.
+| Selection (mean validation NLL) | Seed 11 | Seed 7 |
+|---|---:|---:|
+| Gaussian, M5 / M15 | -30.437 / -27.105 | -30.416 / -27.025 |
+| Gaussian mean | **-28.771** | **-28.720** |
+| Structured, M5 / M15 | -25.409 / -24.643 | -25.653 / -24.821 |
+| Structured mean | -25.026 | -25.237 |
+
+On the disjoint calibrated `calibration_assess` blocks, seed 11:
+
+| Metric | Gaussian M5 | Structured M5 | Gaussian M15 | Structured M15 |
+|---|---:|---:|---:|---:|
+| NLL | **-30.811** | -25.102 | **-27.127** | -24.609 |
+| Sample price CRPS | 1.0371 | **1.0274** | 2.1659 | **1.6885** |
+| MAE | 1.6436 | **1.4254** | 2.6831 | **2.3604** |
+| Persistence / AR(1) MAE | 1.7071 / 1.6460 | same | 2.9100 / 2.7361 | same |
+| Coverage@90 | 0.9444 | 0.9246 | 0.9477 | 0.9195 |
+| Joint coverage@90 | **0.8342** | 0.7836 | **0.8344** | 0.7665 |
+| Width@90 | 6.809 | **5.952** | 12.242 | **9.658** |
+| Energy score | 2.5082 | **2.4746** | 4.4156 | **4.1812** |
+| Log-price variogram | 1.07e-6 | **4.00e-7** | 4.72e-5 | **1.09e-6** |
+
+Paired moving-block bootstrap (400 resamples), Gaussian minus structured: M5 NLL **-5.710** (-5.940, -5.464), CRPS **+0.0097** (+0.0060, +0.0133), MAE **+0.218** (+0.204, +0.234), energy **+0.0337** (+0.0251, +0.0424); M15 NLL **-2.518** (-2.784, -2.256), CRPS **+0.477** (+0.226, +0.827), MAE **+0.323** (+0.294, +0.352), energy **+0.234** (+0.202, +0.266). Positive CRPS/MAE/energy means the Gaussian is worse. Seed 7 has the same direction for NLL, CRPS, MAE and energy.
+
+Calibration is fitted on `calibration_fit`, assessed on `calibration_assess`, and is mean-preserving. Seed-11 factors are Gaussian `[2.5, 1.0, 0.8, 0.8]` / `[2.5, 1.0, 1.0, 1.0]`, structured `[1.35, 1.0, 0.9, 1.0]` / `[1.35, 1.0, 1.0, 1.0]`. Assess NLL improves from -29.955 to -30.811 (Gaussian M5), -26.714 to -27.127 (Gaussian M15), -25.079 to -25.102 (structured M5) and -24.599 to -24.609 (structured M15). The Gaussian `g` factor and the structured `g` factor vary with seed; marginal coverage is repaired, the joint 90% region is not (0.77-0.91 across heads and seeds, with the Gaussian higher on both seeds).
+
+The likelihood winner is also the unsafe sampler. At 256 samples on seed 11, Gaussian sampled upper-wick maxima are **2.331** (M5) and **9.472** (M15) in log units versus actual maxima **0.00692 / 0.00613**; sampled M5/M15 high-low ranges average **336.9 / 108,014** price units (actual 3.98 / 7.31), with maxima **38,419 / 53,298,810**. Structured maxima are **0.00635 / 0.01186**, with range means **19.1 / 34.4** and maxima **57.7 / 94.8**. The structured zero fractions are 0.145 / 0.108 versus actual 0.144 / 0.081. NLL alone would have selected the pathological tail.
+
+Gradient diagnostics: Gaussian seed 11 mean/max raw norm **6.58 / 25.60**, clip mean/max **1.32 / 5.12**; structured seed 11 with `signed_min_scale=1e-4` **4.41 / 9.03**, clip **0.88 / 1.81**. The seed-7 structured run used the old `1e-6` floor and reached **96.13** (clip **19.23**); it is retained as pre-fix replication/ablation evidence, not as the optimization-fixed run. `signed_min_scale=1e-4` is a large improvement, not a complete cure, and clipping is still needed.
+
+Context and component screens: 32/16 beats 64/32 at equal target exposure; 16/8 is worse. Gaussian K=1/2/4 gives -26.123 / -26.866 / -27.085; structured wick K=2/4 gives -24.430 / -24.373. Four signed components and two wick components are retained; weights are learned, not forced uniform.
+
+CPU validation throughput (NLL, batch shapes 32/16): Gaussian **1,636 candles/s**, structured **1,993 candles/s** at batch 32. Full table in `FINAL_REPORT.md`.
+
+Tests: **96 passed**. Frozen evidence is in `artifacts/reports/final_metrics.json`; paired comparisons in `compare_seed7_assess.json` / `compare_seed11_assess.json`; tails in `tail_compare.json` / `tail_compare_seed11.json`; figures in `artifacts/reports/figures/`.
+
+**Selection statement:** the pre-registered NLL rule selects the Gaussian reference. The structured model is better on sample CRPS, MAE, energy, variogram and tail containment on both seeds, but loses 5.71/2.52 nats of NLL on M5/M15 and has lower joint coverage. Both are frozen; neither is an unconditional winner. The Gaussian should not be used for free sampling without truncation; the structured model is the safer generation candidate.
 
 ## Repository layout
 
@@ -177,7 +219,7 @@ artifacts/         checkpoints, reports, current and historical runs
 
 - The model is a research prototype. It is not yet a validated forecaster, and no free-running generative claim is made.
 - The current validation MAE is only modestly better than persistence/AR(1). The paired assessment intervals exclude zero, but the margins are small (M5 is only about 0.011 better than AR(1)); this is not proof of useful economic forecast skill.
-- Aggregate coverage@90 is calibrated to about **0.90**, but the intersection of the four marginal intervals is only about **0.72**. Per-coordinate close coverage remains about **0.82-0.86**, and coverage@50 is about **0.49-0.52**. Do not call the joint region calibrated.
+- Aggregate coverage@90 is **0.919-0.948** and per-coordinate close coverage is **0.899-0.961**, but the intersection of the four marginal intervals is only **0.766-0.906**. The Gaussian is higher on both seeds and is over-covered at M15 seed 7; do not call either joint region calibrated.
 - Calibration is a mean-preserving covariance rescaling fitted on one disjoint validation block and assessed on another; it is not a guarantee under regime shift. The affine location-scaling variant was rejected because it degraded assessment NLL without improving coverage.
 - Sample-based CRPS is unstable because rare far mixture components produce heavy-tailed draws; exact encoded CRPS is the primary score, and the sample mean is reported only as a diagnostic.
 - Seed 11 was better than the primary seed on selection NLL and calibrated assessment, especially for M5. Seed variance is a real limitation; the primary run was not reselected after the replication.

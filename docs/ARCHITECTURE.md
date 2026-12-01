@@ -49,7 +49,7 @@ a_u = log(exp(u + eps) - 1)
 a_d = log(exp(d + eps) - 1)
 ```
 
-Decoding clamps at zero only after the softplus. The Jacobian `-log sigmoid(a)` per wick is available for candle-space diagnostics. Training uses standardized model coordinates; price-space metrics decode predictions and actuals with the same normalizer.
+Decoding clamps at zero only after the softplus. The Jacobian `-log sigmoid(a)` per wick is available for candle-space diagnostics. The Gaussian reference trains on standardized model coordinates. The structured head instead trains on the raw coordinates `(g, b, u, d)`, with `u >= 0` and `d >= 0`; price-space metrics decode predictions and actuals with the same normalizer (Gaussian) or with no normalizer (structured).
 
 ## 4. Shared backbone and independent heads
 
@@ -59,7 +59,7 @@ Decoding clamps at zero only after the softplus. The Jacobian `-log sigmoid(a)` 
 - Static H1/H4 context encoders with their own normalizers and clock features.
 - Causal pre-LN Transformer with sinusoidal positions, residual blocks, GELU feed-forward and dropout.
 - Task adapters: independent linear projections for the M5 and M15 token streams.
-- Task heads: independent K-component 4-D mixture densities. Each component has a location, a full Cholesky covariance and a mixture logit. The Gaussian family has 14 numbers per component; the Student-t family adds one degrees-of-freedom parameter.
+- Task heads: independent K-component densities. The Gaussian reference is a 4-D Gaussian mixture with a location, full Cholesky covariance and mixture logit (14 numbers per component; Student-t adds one degrees-of-freedom parameter). The structured head factors `p(g,b,u,d|h) = p(g,b|h) p(u|g,b,h) p(d|g,b,u,h)`: a full-covariance bivariate Gaussian mixture for signed `(g,b)` and conditional hurdle-Gamma mixtures for positive `u` and `d`.
 
 The shared parameters are the encoders, temporal projection, timeframe embedding and Transformer trunk. Adapters and heads are task-specific. Both task losses update the shared trunk, which is the intended transfer mechanism.
 
@@ -87,6 +87,19 @@ Each task term is normalized by its number of valid masked targets, so unequal M
 
 `K=4`, full covariance via `scale_tril = diag(softplus(raw_diag) + min_scale) + strictly_lower(raw)`. The diagonal floor prevents singular covariance. This is the current selected family after a pilot comparison.
 
+### Structured signed + hurdle-Gamma head
+
+This is the correct-support alternative to the 4-D Gaussian. `(g,b)` is a full-covariance bivariate Gaussian mixture. The wick coordinates are raw non-negative `u,d`; each conditional density is a hurdle-Gamma mixture with an exact-zero point mass and positive Gamma components:
+
+```
+p(u|g,b,h) = pi0(g,b,h) * delta_0(u)
+           + (1 - pi0(g,b,h)) * sum_k w_k(g,b,h) Gamma(u; shape_k, rate_k)
+p(d|g,b,u,h) = pi0(g,b,u,h) * delta_0(d)
+             + (1 - pi0(d)) * sum_k v_k(g,b,u,h) Gamma(d; shape_k, rate_k)
+```
+
+The Gamma shape is `min_shape + softplus(raw)`, so the density can concentrate mass near zero, which is where small wicks live. `d` is evaluated conditional on the observed `u`. The likelihood is a density on raw `u,d`, so it requires no softplus Jacobian; the price-space likelihood adds only `log O + log H + log L + log C`. The zero point mass is evaluated at `u <= 1e-7`; that floor is a numerical support boundary, not a clamp on sampled prices or wicks. Sampling converts the positive draws to model coordinates with `a = log(expm1(u + 1e-8))` before decoding.
+
 ### Multivariate Student-t mixture
 
 Each component uses the same Cholesky scale matrix and a learnable degrees-of-freedom parameter `df > 2.05`. The log density is
@@ -111,9 +124,9 @@ Validation is split chronologically into selection, calibration_fit and calibrat
 
 ## 9. Covariance calibration
 
-Calibration is fitted on calibration_fit and assessed on calibration_assess. It is mean-preserving: component locations and mixture weights are unchanged, while each Cholesky row is multiplied by a per-coordinate factor. If the original covariance is Sigma = L L^T and D = diag(factors), the calibrated covariance is D Sigma D. This preserves positive-definite Cholesky structure but intentionally changes marginal scales and correlations, so joint scores are recomputed rather than assumed.
+Calibration is fitted on calibration_fit and assessed on calibration_assess. It is mean-preserving: component locations, wick means and mixture weights are unchanged. For the Gaussian/structured signed covariance, each Cholesky row is multiplied by a per-coordinate factor; if the original covariance is Sigma = L L^T and D = diag(factors), the calibrated covariance is D Sigma D. For the structured hurdle-Gamma, shape is divided by `s^2` and the rate is recomputed from the unchanged mean, so the wick mean is preserved and only its variance changes. This is a variance/interval calibration, not a change of variable, so no log-Jacobian is applied. It preserves positive-definite Cholesky structure but intentionally changes marginal scales and correlations, so joint scores are recomputed rather than assumed.
 
-The earlier affine variant also scaled component locations about the mixture mean. It made a coordinate-wise affine transform mathematically exact but degraded held-out NLL substantially on both seeds, so it was rejected. Scale-only calibration improved assessment NLL and exact CRPS for both seeds and raised marginal coverage@90 to about 0.90. It does not make the joint 90% region calibrated (about 0.72), and close coverage remains about 0.82-0.86. Factors are frozen per run; they are not fitted on test.
+The earlier affine variant also scaled component locations about the mixture mean. It made a coordinate-wise affine transform mathematically exact but degraded held-out NLL substantially on both seeds, so it was rejected. Scale-only calibration improved assessment NLL and exact CRPS for both seeds and put aggregate marginal coverage@90 at 0.919-0.948 and per-coordinate close coverage at 0.899-0.961. It does not make the joint 90% region calibrated: joint coverage@90 is 0.766-0.844 across heads and seeds, and the seed-11 ordering reverses the seed-7 ordering. Factors are frozen per run; they are not fitted on test.
 
 ## 10. Historical hierarchy (obsolete)
 

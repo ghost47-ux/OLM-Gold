@@ -14,6 +14,7 @@ from olm.multitask.data import WindowDataset, _dense_blocks, _weekday
 from olm.multitask.evaluation import _apply_coordinate_scales, _moving_block_bootstrap_delta
 from olm.multitask.model import build_multitask_model, sequence_log_prob
 from olm.multitask.scoring import encoded_candle_nll, gaussian_mixture_crps
+from olm.multitask.trainer import BalancedBatchSampler
 
 
 def _tiny_series(rows: int = 40, freq_minutes: int = 5, seed: int = 3):
@@ -25,6 +26,18 @@ def _tiny_series(rows: int = 40, freq_minutes: int = 5, seed: int = 3):
     ts = offsets + np.datetime64("2026-01-05T00:00:00")
     temporal = rng.normal(size=(rows, 14)).astype(np.float64)
     return ResolutionArrays(ts=ts, coords=coords, prices=prices, prev_close=prev, temporal=temporal)
+
+
+def test_balanced_sampler_covers_each_example_once():
+    sampler = BalancedBatchSampler(size=53, num_batches=17, seed=11)
+    batches = list(sampler)
+    assert len(batches) == 17
+    flat = [index for batch in batches for index in batch]
+    assert len(flat) == 53
+    assert sorted(flat) == list(range(53))
+    assert max(len(batch) for batch in batches) - min(len(batch) for batch in batches) <= 1
+    # A second epoch is a fresh permutation, not a replay of the first.
+    assert list(sampler) != batches
 
 
 def _tiny_batch(batch_size: int = 2, window: int = 4, temporal_dim: int = 14) -> dict:
@@ -265,7 +278,7 @@ def test_encoded_nll_contains_normalizer_and_wick_jacobians():
     target = torch.zeros(1, 1, 4)
     got = encoded_candle_nll(output, target, torch.ones(1, 1, dtype=torch.bool), normalizer)
     logp = sequence_log_prob(output, target)
-    expected = -logp + (-torch.log(torch.sigmoid(torch.tensor(0.0))) * 2.0)
+    expected = -logp + (torch.log(torch.sigmoid(torch.tensor(0.0))) * 2.0)
     assert torch.allclose(got, expected, atol=1e-6)
 
 

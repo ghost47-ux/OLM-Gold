@@ -80,8 +80,19 @@ def encoded_candle_nll_values(output, target_z: torch.Tensor, normalizer) -> tor
     mean = torch.as_tensor(normalizer.mean, dtype=target_z.dtype, device=target_z.device)
     std = torch.as_tensor(normalizer.std, dtype=target_z.dtype, device=target_z.device)
     model_coords = target_z * std + mean
+    if hasattr(output, "log_prob_candle"):
+        # The structured head models positive u,d directly.  The stored model
+        # coordinates are a_u,a_d; map them back before evaluating its density.
+        positive = model_coords.clone()
+        positive[..., 2:4] = F.softplus(model_coords[..., 2:4]) - 1e-8
+        log_prob_z = output.log_prob_candle(positive)
+        # The head already returns a density on u,d; there is no normalizer or
+        # softplus Jacobian left to apply.
+        return -log_prob_z
     log_prob_z = sequence_log_prob(output, target_z)
-    log_jacobian = F.logsigmoid(model_coords[..., 2:4]).sum(dim=-1) - torch.log(std).sum()
+    # p(u) = p(a_u) / sigmoid(a_u), so the encoded-space correction is
+    # -log sigmoid, not +log sigmoid.  The latter is the price-space Jacobian.
+    log_jacobian = -F.logsigmoid(model_coords[..., 2:4]).sum(dim=-1) - torch.log(std).sum()
     return -(log_prob_z + log_jacobian)
 
 
@@ -104,11 +115,20 @@ def price_space_nll_values(output, target_z: torch.Tensor, target_prices: torch.
     mean = torch.as_tensor(normalizer.mean, dtype=target_z.dtype, device=target_z.device)
     std = torch.as_tensor(normalizer.std, dtype=target_z.dtype, device=target_z.device)
     model_coords = target_z * std + mean
-    log_prob_z = sequence_log_prob(output, target_z)
+    if hasattr(output, "log_prob_candle"):
+        positive = model_coords.clone()
+        positive[..., 2:4] = F.softplus(model_coords[..., 2:4]) - 1e-8
+        log_prob_z = output.log_prob_candle(positive)
+    else:
+        log_prob_z = sequence_log_prob(output, target_z)
     prices = target_prices.clamp_min(1e-12)
     logdet_prices = torch.log(prices).sum(dim=-1)
-    logdet_wicks = F.logsigmoid(model_coords[..., 2:4]).sum(dim=-1)
-    logdet_normalizer = -torch.log(std).sum()
+    # The structured head is a density on raw u,d, so its price-space map has
+    # no softplus wick correction.  The Gaussian reference models a_u,a_d.
+    logdet_wicks = (torch.zeros_like(logdet_prices) if hasattr(output, "log_prob_candle")
+                    else F.logsigmoid(model_coords[..., 2:4]).sum(dim=-1))
+    logdet_normalizer = (torch.zeros_like(logdet_prices) if hasattr(output, "log_prob_candle")
+                         else -torch.log(std).sum())
     return -(log_prob_z + logdet_prices + logdet_wicks + logdet_normalizer)
 
 
@@ -119,6 +139,8 @@ def price_space_nll(output, target_z: torch.Tensor, target_prices: torch.Tensor,
 
 
 def masked_crps(output, target_z: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    """Mean coordinate-wise Gaussian-mixture CRPS over valid positions."""
+    """Mean coordinate-wise CRPS over valid positions."""
+    if hasattr(output, "log_prob_candle"):
+        raise ValueError("structured CRPS needs raw candle coordinates; use marginal_crps in evaluation")
     crps = gaussian_mixture_crps(output, target_z).mean(dim=-1)
     return masked_mean(crps, mask)

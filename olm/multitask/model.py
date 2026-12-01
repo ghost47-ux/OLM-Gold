@@ -9,6 +9,7 @@ from torch import nn
 
 from olm.models.candle_encoder import CandleEncoder
 from olm.models.probability_head import MixtureDensityHead, MixtureOutput
+from olm.models.structured_head import StructuredCandleHead, StructuredMixtureOutput
 from olm.models.temporal_encoder import TemporalEncoder
 from olm.models.transformer import CausalTransformer, sinusoidal_positions
 
@@ -32,14 +33,20 @@ class MultiTaskOLM(nn.Module):
         self.trunk = CausalTransformer(d, config.n_heads, config.d_ff, config.n_layers, config.dropout)
         self.m5_adapter = nn.LayerNorm(d)
         self.m15_adapter = nn.LayerNorm(d)
-        self.m5_head = MixtureDensityHead(
-            d, config.n_components, config.min_scale, config.dropout, config.family,
-            config.init_df, config.covariance, config.init_scale,
-        )
-        self.m15_head = MixtureDensityHead(
-            d, config.n_components, config.min_scale, config.dropout, config.family,
-            config.init_df, config.covariance, config.init_scale,
-        )
+        if config.head_type == "structured":
+            head_factory = lambda: StructuredCandleHead(
+                d, config.signed_components, config.wick_components,
+                config.signed_init_g, config.signed_init_b, config.signed_min_scale,
+                config.wick_mean_init, config.wick_min_shape, config.dropout,
+                config.wick_zero_prob_init,
+            )
+        else:
+            head_factory = lambda: MixtureDensityHead(
+                d, config.n_components, config.min_scale, config.dropout, config.family,
+                config.init_df, config.covariance, config.init_scale,
+            )
+        self.m5_head = head_factory()
+        self.m15_head = head_factory()
 
     def _tokens(self, candles: torch.Tensor, temporal: torch.Tensor, timeframe_id: int, start: int) -> torch.Tensor:
         # start offsets the sinusoidal positions so H4 -> H1 -> sequence remains
@@ -53,7 +60,7 @@ class MultiTaskOLM(nn.Module):
         x = x + positions.unsqueeze(0)
         return x
 
-    def forward_task(self, batch: dict[str, torch.Tensor], task: str) -> MixtureOutput:
+    def forward_task(self, batch: dict[str, torch.Tensor], task: str) -> MixtureOutput | StructuredMixtureOutput:
         if task not in ("m5", "m15"):
             raise ValueError("task must be m5 or m15")
         x = batch["x"]
@@ -94,8 +101,10 @@ def build_multitask_model(config, temporal_dim: int) -> MultiTaskOLM:
     return model
 
 
-def sequence_log_prob(output: MixtureOutput, target: torch.Tensor) -> torch.Tensor:
+def sequence_log_prob(output, target: torch.Tensor) -> torch.Tensor:
     """Target (B,T,4), output leading (B,T,K,...) -> (B,T)."""
+    if hasattr(output, "log_prob_candle"):
+        return output.log_prob_candle(target)
     b, t = target.shape[:2]
     flat = MixtureOutput(
         logits=output.logits.reshape(b * t, -1),
@@ -107,5 +116,5 @@ def sequence_log_prob(output: MixtureOutput, target: torch.Tensor) -> torch.Tens
     return flat.log_prob(target.reshape(b * t, 4)).reshape(b, t)
 
 
-def sequence_mean(output: MixtureOutput) -> torch.Tensor:
+def sequence_mean(output) -> torch.Tensor:
     return output.mean()

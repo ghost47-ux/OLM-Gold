@@ -1,6 +1,6 @@
 # Experiment Log
 
-This log is authoritative for the current dense model. Older hierarchy/Gaussian runs are retained only as history and must not be quoted as current metrics.
+This log is authoritative for the current dense model. Older hierarchy/Gaussian runs are retained only as history. The section **Corrected likelihood rerun (current)** supersedes the older dense metrics below; the older table is kept to document the scoring defect and is not a current result.
 
 ## Dense primary run
 
@@ -105,3 +105,80 @@ The offline suite includes 19 multitask tests plus legacy coverage: next-candle 
 ## Deprecated history
 
 The earlier hierarchy and overlapping-window Gaussian runs are obsolete. In particular, old NLL values around 3.9 and calibration factors around [2.3, 0.9, 0.9, 1.1] came from a different target accounting and scoring pipeline; they are not comparable to the dense numbers above. The hierarchy checkpoint conditioned M5 on a completed future M15 parent and is invalid for clean independent M5 evidence.
+
+## Corrected likelihood rerun (current)
+
+The earlier dense run applied the wick Jacobian with the wrong sign. The encoded NLL is now
+
+```
+NLL = -(log p(z) + log p_price_jacobian)
+log jacobian = -sum log sigmoid(a_u, a_d) - sum log(std)
+```
+
+This changes the NLL scale and sign relative to the historical table; historical NLL values are not comparable. The corrected Gaussian reference and the structured signed + hurdle-Gamma head were trained from fresh initialization on the same splits, same 32/16 context, same dense blocks, one optimizer, equal task weights, and gradient clipping 5.0.
+
+### Selection NLL (lower is better; frozen selection partition)
+
+| Run | Seed | Best epoch | M5 NLL | M15 NLL | Mean NLL | Params |
+|---|---:|---:|---:|---:|---:|---:|
+| Gaussian reference | 7 | 8 | -30.416 | -27.025 | -28.720 | 747,896 |
+| Gaussian reference | 11 | 7 | -30.437 | -27.105 | -28.771 | 747,896 |
+| Structured hurdle-Gamma | 7 | 8 | -25.653 | -24.821 | -25.237 | 809,548 |
+| Structured hurdle-Gamma | 11 | 6 | -25.409 | -24.643 | -25.026 | 809,548 |
+
+The Gaussian wins mean NLL by about 3.5 nats on both seeds; per task the seed-11 gaps are 5.71 (M5) and 2.52 (M15). The structured head wins selection MAE and price-space sample CRPS: seed 7 M5/M15 MAE 1.965/3.517 vs 2.172/3.863 for Gaussian, and CRPS 1.440/2.571 vs 1.499/2.667. This is a real trade-off, not a single-metric win. Seed 11 is the corrected primary pair; seed 7 structured used the old `signed_min_scale=1e-6` and is replication/ablation evidence for the optimization fix.
+
+### Calibrated assessment and paired comparison (seed 11)
+
+| Metric | Gaussian M5 | Structured M5 | Gaussian M15 | Structured M15 |
+|---|---:|---:|---:|---:|
+| NLL | **-30.811** | -25.102 | **-27.127** | -24.609 |
+| Sample price CRPS | 1.0371 | **1.0274** | 2.1659 | **1.6885** |
+| MAE | 1.6436 | **1.4254** | 2.6831 | **2.3604** |
+| Coverage@90 | 0.9444 | 0.9246 | 0.9477 | 0.9195 |
+| Joint coverage@90 | **0.8342** | 0.7836 | **0.8344** | 0.7665 |
+| Width@90 | 6.809 | **5.952** | 12.242 | **9.658** |
+| Energy score | 2.5082 | **2.4746** | 4.4156 | **4.1812** |
+| Variogram | 1.07e-6 | **4.00e-7** | 4.72e-5 | **1.09e-6** |
+
+Paired moving-block bootstrap, Gaussian minus structured, 400 resamples: M5 NLL -5.710 (-5.940, -5.464), CRPS +0.0097 (+0.0060, +0.0133), MAE +0.218 (+0.204, +0.234), energy +0.0337 (+0.0251, +0.0424); M15 NLL -2.518 (-2.784, -2.256), CRPS +0.477 (+0.226, +0.827), MAE +0.323 (+0.294, +0.352), energy +0.234 (+0.202, +0.266). Positive CRPS/MAE/energy means the Gaussian is worse. Seed 7 reproduces the same directions: Gaussian NLL better by 5.59/2.45, structured CRPS better by 0.0148/0.1899, MAE better by 0.220/0.317, energy better by 0.043/0.202. Gaussian joint coverage is also higher on seed 7 (0.838/0.906 vs 0.838/0.829).
+
+Calibration factors: Gaussian seed 11 `[2.5, 1, 0.8, 0.8]` / `[2.5, 1, 1, 1]`, structured seed 11 `[1.35, 1, 0.9, 1]` / `[1.35, 1, 1, 1]`. Assess NLL improves by 0.856/0.413 (Gaussian) and 0.023/0.010 (structured). The seed-11 Gaussian joint coverage is better than structured; seed-7 structured joint coverage was better on M5 and marginally on M15. Joint calibration is not stable across seeds.
+
+### Gradient audit
+
+| Run | Mean raw grad | Max raw grad | Mean clip ratio | Max clip ratio | Mean update | Max update |
+|---|---:|---:|---:|---:|---:|---:|
+| Gaussian seed 7 | 7.81 | 81.74 | 1.56 | 16.35 | - | - |
+| Gaussian seed 11 | 6.58 | 25.60 | 1.32 | 5.12 | 0.010 | 0.024 |
+| Structured seed 7, floor 1e-6 | 30.23 | 96.13 | 6.05 | 19.23 | - | - |
+| Structured seed 11, floor 1e-4 | 4.41 | 9.03 | 0.88 | 1.81 | 0.012 | 0.034 |
+
+The old structured spikes came from the signed-GMM Cholesky output, not the Gamma wick head. Raising `signed_min_scale` from 1e-6 to 1e-4 reduced the max raw gradient from about 96 to 9 and the max clip ratio from 19.2 to 1.8. This is a large improvement, not a complete cure: clipping remains active and is still needed. The wick floor alone did not fix it.
+
+### Context and component screens (single 165-step pass unless stated)
+
+| Screen | Selection mean NLL |
+|---|---:|
+| Context 16/8, one pass (300 steps) | -27.791 |
+| Context 16/8, fixed 165 steps | -27.373 |
+| Context 32/16, one pass (165 steps) | -27.050 |
+| Context 64/32, one pass (92 steps) | -26.571 |
+| Context 64/32, fixed 165 steps | -27.506 |
+| Gaussian K=1 | -26.123 |
+| Gaussian K=2 | -26.866 |
+| Gaussian K=4 | -27.085 |
+| Structured wick K=2 | -24.430 |
+| Structured wick K=4 | -24.373 |
+
+Context 64/32 wins only when it is allowed 1.8 passes over the data; at equal target exposure (one pass) 32/16 beats it. There is no clean evidence for retaining a longer context, so 32/16 is kept. Four signed components are retained. The wick component difference is negligible; two is kept as the cheaper model.
+
+### Likelihood and sample-tail diagnosis
+
+The Gaussian reference has a severe sampled-wick pathology even though its NLL is better. At 256 samples on seed 11, Gaussian M5/M15 sampled upper-wick maxima were 2.331/9.472 in log units (actual 0.00692/0.00613), and sampled high-low ranges averaged 336.9/108,014 price units (actual 3.98/7.31) with maxima 38,419/53,298,810. The structured maxima were 0.00635/0.01186 with range means 19.1/34.4 and maxima 57.7/94.8. These are draws from the fitted density, not a decoding error. NLL alone cannot distinguish these behaviours, so wick tails and sample CRPS are reported alongside it.
+
+The exact encoded CRPS values are not comparable across heads: the Gaussian score is in transformed candle coordinates while the structured score is in raw positive-wick coordinates. Price-space sample CRPS is the comparable score and is reported separately.
+
+### Superseded history
+
+The older dense table (NLL around 11, positive) is retained only to show the pre-fix scoring defect. Its calibration, coverage and bootstrap numbers are not current evidence. The old hierarchy runs below are also obsolete.

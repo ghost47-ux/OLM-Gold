@@ -24,7 +24,18 @@ class MultiTaskConfig:
     n_heads: int = 4
     d_ff: int = 384
     dropout: float = 0.0
+    # "gaussian" preserves the reference joint mixture; "structured" selects
+    # the signed-GMM + conditional hurdle-Gamma factorization.
+    head_type: str = "gaussian"
     n_components: int = 4
+    signed_components: int = 4
+    wick_components: int = 2
+    signed_init_g: float = 2.5e-4
+    signed_init_b: float = 8.0e-4
+    signed_min_scale: float = 1e-4
+    wick_mean_init: float = 2.0e-4
+    wick_min_shape: float = 0.05
+    wick_zero_prob_init: float = 0.12
     family: str = "gaussian"
     min_scale: float = 0.05
     init_scale: float = 0.80
@@ -61,6 +72,8 @@ class MultiTaskConfig:
     def __post_init__(self) -> None:
         if self.m5_window < 4 or self.m15_window < 4:
             raise ValueError("window must be at least 4 candles")
+        if self.head_type not in ("gaussian", "structured"):
+            raise ValueError("head_type must be gaussian or structured")
         if self.family not in ("gaussian", "student_t"):
             raise ValueError("family must be gaussian or student_t")
         if self.covariance not in ("full", "diagonal"):
@@ -74,6 +87,8 @@ class MultiTaskConfig:
             raise ValueError("windows must be at least 4 candles")
         if self.h1_context < 1 or self.h4_context < 1:
             raise ValueError("H1/H4 context must be non-empty")
+        if self.head_type not in ("gaussian", "structured"):
+            raise ValueError("head_type must be gaussian or structured")
         if self.family not in ("gaussian", "student_t"):
             raise ValueError("family must be gaussian or student_t")
         if self.covariance not in ("full", "diagonal"):
@@ -84,6 +99,12 @@ class MultiTaskConfig:
             raise ValueError("crps_weight must be non-negative")
         if self.crps_weight > 0 and self.family != "gaussian":
             raise ValueError("closed-form CRPS auxiliary requires Gaussian family")
+        if self.head_type == "structured" and self.crps_weight > 0:
+            raise ValueError("structured head currently trains on NLL; set crps_weight=0")
+        if self.signed_components < 1 or self.wick_components < 1:
+            raise ValueError("structured component counts must be positive")
+        if self.wick_min_shape <= 0:
+            raise ValueError("wick_min_shape must be positive")
         if self.d_model % self.n_heads:
             raise ValueError("d_model must be divisible by n_heads")
         if self.init_df <= 2.05:

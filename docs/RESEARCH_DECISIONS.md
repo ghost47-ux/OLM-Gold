@@ -24,7 +24,9 @@ This file records choices that constrain what the current OLM can claim. Histori
 
 **Why:** raw OHLC has hard ordering constraints; an unconstrained density on prices assigns mass to invalid candles. The transform is analytically invertible and preserves the joint four-coordinate object.
 
-**Rejected:** clipping raw Gaussian samples, independent per-coordinate heads, Dirichlet-only models.
+**Rejected:** clipping raw Gaussian samples as the primary fix, independent per-coordinate heads, Dirichlet-only models.
+
+**Current exception:** the structured head does not use inverse-softplus for wicks. It models raw positive `u,d` with a hurdle-Gamma density, so no wick Jacobian is applied. The Gaussian reference retains the transform and its corrected Jacobian.
 
 ## D4. Full-covariance mixtures with a scale floor
 
@@ -82,10 +84,20 @@ This file records choices that constrain what the current OLM can claim. Histori
 
 ## D12. Mean-preserving covariance calibration
 
-**Decision:** fit one covariance factor per OHLC coordinate on calibration_fit, leave component locations fixed, scale each Cholesky row, assess on calibration_assess, and report NLL/CRPS/coverage before and after. An affine variant that also scaled component locations about the mixture mean was tested and rejected because it degraded held-out NLL without improving coverage.
+**Decision:** fit one factor per OHLC coordinate on calibration_fit, leave component locations fixed, scale each signed/encoded Cholesky row, assess on calibration_assess, and report NLL/CRPS/coverage before and after. For structured wicks, preserve the Gamma mean: divide shape by `s^2`, recompute rate from the unchanged mean, and apply no log-Jacobian. An affine variant that also scaled component locations about the mixture mean was tested and rejected because it degraded held-out NLL without improving coverage.
 
 **Why:** scaling only the covariance repairs marginal intervals while retaining the fitted component locations; it improved both NLL and CRPS on the disjoint assessment blocks. The transform changes correlations by design, and joint coverage is reported, not assumed preserved. The factors are not a guarantee under regime shift; seed 11 produced different factors and over-covered M5 at 90%, which is disclosed.
 
 ## D13. Legacy hierarchy
 
 The former `p(P) p(C1|P) p(C2|P,C1) p(C3|P,C1,C2)` decomposition and aggregation loss are **obsolete for current claims**. They remain in code/docs as a historical experiment. Its parent-to-child future conditioning and hierarchy losses are not used by the current multi-task model.
+
+## D14. Corrected evidence supersedes D8-D10
+
+The values in D8-D10 are pre-Jacobian historical numbers. The corrected primary pair is seed 11: Gaussian selection mean NLL -28.771, structured -25.026; calibrated assessment Gaussian -30.811/-27.127, structured -25.102/-24.609 on M5/M15; sample price CRPS 1.037/2.166 vs 1.027/1.689; MAE 1.644/2.683 vs 1.425/2.360. Paired bootstrap intervals exclude zero for the NLL, CRPS, MAE and energy differences.
+
+The Gaussian is the pre-registered NLL champion. The structured model is the safer generator: on seed 11 its sampled upper-wick maxima were 0.00635/0.01186 versus actual 0.00692/0.00613, while the Gaussian reached 2.331/9.472 and sampled high-low ranges up to 38,419/53,298,810 price units. No single unconditional winner is claimed.
+
+Corrected gradient policy: clip 5.0. Gaussian seed-11 raw norm mean/max 6.58/25.60; structured seed-11 (signed floor 1e-4) 4.41/9.03. The structured seed-7 run used floor 1e-6 and reached 96.13, so it is pre-fix replication/ablation evidence, not the optimization-fixed run. `signed_min_scale=1e-4` is a large reduction, not a complete cure.
+
+Corrected CPU throughput at batch 32: Gaussian 1,636 candles/s, structured 1,993 candles/s. The earlier 3,900-4,000 figure used a different measurement and is superseded.

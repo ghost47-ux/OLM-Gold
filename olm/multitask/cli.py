@@ -41,8 +41,17 @@ def _add_shared_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--n-heads", type=int, default=d.n_heads)
     parser.add_argument("--d-ff", type=int, default=d.d_ff)
     parser.add_argument("--dropout", type=float, default=d.dropout)
+    parser.add_argument("--head-type", choices=["gaussian", "structured"], default=d.head_type)
     parser.add_argument("--family", choices=["gaussian", "student_t"], default=d.family)
     parser.add_argument("--components", type=int, default=d.n_components)
+    parser.add_argument("--signed-components", type=int, default=d.signed_components)
+    parser.add_argument("--wick-components", type=int, default=d.wick_components)
+    parser.add_argument("--signed-init-g", type=float, default=d.signed_init_g)
+    parser.add_argument("--signed-init-b", type=float, default=d.signed_init_b)
+    parser.add_argument("--signed-min-scale", type=float, default=d.signed_min_scale)
+    parser.add_argument("--wick-mean-init", type=float, default=d.wick_mean_init)
+    parser.add_argument("--wick-min-shape", type=float, default=d.wick_min_shape)
+    parser.add_argument("--wick-zero-prob-init", type=float, default=d.wick_zero_prob_init)
     parser.add_argument("--min-scale", type=float, default=d.min_scale)
     parser.add_argument("--init-scale", type=float, default=d.init_scale)
     parser.add_argument("--covariance", choices=["full", "diagonal"], default=d.covariance)
@@ -77,9 +86,13 @@ def _config_from_args(args) -> MultiTaskConfig:
         eval_batch_size=args.eval_batch_size,
         epochs=args.epochs, max_steps=args.max_steps,
         d_model=args.d_model, n_layers=args.layers, n_heads=args.n_heads, d_ff=args.d_ff, dropout=args.dropout,
-        family=args.family, n_components=args.components, min_scale=args.min_scale,
-        init_scale=args.init_scale, covariance=args.covariance, crps_weight=args.crps_weight,
-        init_df=args.init_df,
+        head_type=args.head_type, family=args.family, n_components=args.components,
+        signed_components=args.signed_components, wick_components=args.wick_components,
+        signed_init_g=args.signed_init_g, signed_init_b=args.signed_init_b,
+        signed_min_scale=args.signed_min_scale, wick_mean_init=args.wick_mean_init,
+        wick_min_shape=args.wick_min_shape, wick_zero_prob_init=args.wick_zero_prob_init,
+        min_scale=args.min_scale, init_scale=args.init_scale, covariance=args.covariance,
+        crps_weight=args.crps_weight, init_df=args.init_df,
         lr=args.lr, min_lr_ratio=args.min_lr_ratio, warmup_steps=args.warmup_steps,
         weight_decay=args.weight_decay, grad_clip=args.grad_clip,
         lambda_m5=args.lambda_m5, lambda_m15=args.lambda_m15,

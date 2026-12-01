@@ -2,6 +2,8 @@
 
 Scope: the current dense independent-head OLM, not the legacy hierarchy. All numbers below come from real XAU/USD data on the frozen splits. The test partition has not been read for model metrics.
 
+> **Superseded evidence.** This audit predates the corrected wick Jacobian, the structured signed + hurdle-Gamma head, and the `signed_min_scale=1e-4` optimization fix. Its positive NLL values and clip-50 protocol are historical. Use `FINAL_REPORT.md` and `docs/EXPERIMENT_LOG.md` for current results.
+
 ## Verdict
 
 The implementation now meets the structural contract: one shared causal Transformer, one optimizer, two timeframe-specific heads, dense shifted next-candle targets, teacher forcing only, disjoint validation roles, and a sealed test split. The statistical result is modest: calibrated marginal 90% coverage is about 0.90, but per-coordinate close coverage and joint coverage are weak; MAE edges over persistence/AR(1) are small.

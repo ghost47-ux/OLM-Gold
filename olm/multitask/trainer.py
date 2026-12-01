@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Sampler
 
 from olm.multitask.evaluation import evaluate_task, fit_task_ar1
 from olm.multitask.model import build_multitask_model
@@ -43,6 +43,42 @@ def _seed(seed: int) -> None:
     torch.manual_seed(seed)
 
 
+class BalancedBatchSampler(Sampler[list[int]]):
+    """One deterministic pass split into exactly ``num_batches`` batches.
+
+    M5 and M15 contain different numbers of dense blocks, so a fixed DataLoader
+    batch size cannot produce the same number of optimizer steps without
+    reusing a block.  This sampler partitions a fresh permutation of every
+    block into the requested number of batches (sizes differ by at most one),
+    so every eligible target contributes exactly once per epoch and both tasks
+    contribute to every optimizer update.
+    """
+
+    def __init__(self, size: int, num_batches: int, seed: int) -> None:
+        if size <= 0 or num_batches <= 0:
+            raise ValueError("size and num_batches must be positive")
+        if num_batches > size:
+            raise ValueError("cannot create more batches than samples")
+        self.size = int(size)
+        self.num_batches = int(num_batches)
+        self.seed = int(seed)
+        self.epoch = 0
+
+    def __iter__(self):
+        generator = torch.Generator().manual_seed(self.seed + self.epoch)
+        self.epoch += 1
+        permutation = torch.randperm(self.size, generator=generator).tolist()
+        base, remainder = divmod(self.size, self.num_batches)
+        start = 0
+        for index in range(self.num_batches):
+            width = base + (1 if index < remainder else 0)
+            yield permutation[start:start + width]
+            start += width
+
+    def __len__(self) -> int:
+        return self.num_batches
+
+
 class MultiTaskTrainer:
     def __init__(self, config, data, run_dir: Path, device: str = "cpu") -> None:
         self.config = config
@@ -60,11 +96,22 @@ class MultiTaskTrainer:
             self.model.parameters(), lr=config.lr, weight_decay=config.weight_decay
         )
         batch_sizes = {"m5": config.batch_size, "m15": config.m15_batch_size}
+        # The larger target-volume task determines the shared optimizer-step
+        # count.  Both loaders are exhausted exactly once, without dropping the
+        # final partial batch or duplicating M15 to match M5.
+        self.steps_per_epoch = max(
+            1,
+            math.ceil(len(data.datasets["train"]["m5"]) / batch_sizes["m5"]),
+            math.ceil(len(data.datasets["train"]["m15"]) / batch_sizes["m15"]),
+        )
         self.train_loaders = {
             task: DataLoader(
-                data.datasets["train"][task], batch_size=batch_sizes[task], shuffle=True,
-                drop_last=False, num_workers=0,
-                generator=torch.Generator().manual_seed(config.seed + (0 if task == "m5" else 1)),
+                data.datasets["train"][task],
+                batch_sampler=BalancedBatchSampler(
+                    len(data.datasets["train"][task]), self.steps_per_epoch,
+                    config.seed + (0 if task == "m5" else 100_003),
+                ),
+                num_workers=0,
             )
             for task in ("m5", "m15")
         }
@@ -82,13 +129,6 @@ class MultiTaskTrainer:
             )
             for task in ("m5", "m15")
         }
-        # The larger target-volume task determines the shared optimizer-step
-        # count.  Both loaders are exhausted without dropping the final batch.
-        self.steps_per_epoch = max(
-            1,
-            math.ceil(len(data.datasets["train"]["m5"]) / batch_sizes["m5"]),
-            math.ceil(len(data.datasets["train"]["m15"]) / batch_sizes["m15"]),
-        )
         total = config.max_steps or (self.steps_per_epoch * config.epochs)
         self.total_steps = max(1, int(total))
         self.scheduler = build_scheduler(
@@ -106,6 +146,7 @@ class MultiTaskTrainer:
         self.grad_stats = {
             "measured_steps": 0, "clipped_steps": 0, "raw_norm_sum": 0.0,
             "raw_norm_max": 0.0, "cosine_sum": 0.0, "cosine_count": 0,
+            "update_norm_sum": 0.0, "update_norm_max": 0.0, "update_count": 0,
         }
 
     def _checkpoint_payload(self) -> dict:
@@ -236,9 +277,12 @@ class MultiTaskTrainer:
                 for task in ("m5", "m15"):
                     try:
                         batches[task] = next(iterators[task])
-                    except StopIteration:
-                        iterators[task] = iter(self.train_loaders[task])
-                        batches[task] = next(iterators[task])
+                    except StopIteration as exc:
+                        # The balanced sampler yields exactly steps_per_epoch
+                        # batches.  Silently restarting would duplicate targets.
+                        raise RuntimeError(
+                            f"{task} loader exhausted before the shared step budget"
+                        ) from exc
                 out5 = self.model.forward_task(batches["m5"], "m5")
                 out15 = self.model.forward_task(batches["m15"], "m15")
                 mask5 = batches["m5"]["target_mask"].reshape(batches["m5"]["target"].shape[:2])
@@ -257,8 +301,12 @@ class MultiTaskTrainer:
                     raise RuntimeError(f"non-finite task loss at step {self.global_step}: {loss5.item()} {loss15.item()}")
                 total = self.config.lambda_m5 * loss5 + self.config.lambda_m15 * loss15
                 diag = {}
+                update_snapshot = None
                 if self.global_step % self.config.diag_every == 0:
                     diag = self._probe_task_gradients(loss5, loss15)
+                    # Measure the actual optimizer displacement (including
+                    # AdamW decoupled decay) on diagnostic steps only.
+                    update_snapshot = [p.detach().clone() for p in self.model.parameters()]
                 self.optimizer.zero_grad(set_to_none=True)
                 # Separate backward passes make the two task contributions
                 # explicit; they accumulate into one shared parameter gradient.
@@ -275,6 +323,18 @@ class MultiTaskTrainer:
                     self.grad_stats["cosine_sum"] += diag["shared_grad_cosine"]
                     self.grad_stats["cosine_count"] += 1
                 self.optimizer.step()
+                if update_snapshot is not None:
+                    update_sq = sum(
+                        float((p.detach() - old).pow(2).sum().item())
+                        for p, old in zip(self.model.parameters(), update_snapshot)
+                    )
+                    update_norm = update_sq ** 0.5
+                    diag["update_norm"] = update_norm
+                    self.grad_stats["update_norm_sum"] += update_norm
+                    self.grad_stats["update_norm_max"] = max(
+                        self.grad_stats["update_norm_max"], update_norm
+                    )
+                    self.grad_stats["update_count"] += 1
                 self.scheduler.step()
                 self.global_step += 1
                 n_steps += 1
@@ -282,6 +342,8 @@ class MultiTaskTrainer:
                 sums["m15"] += float(loss15.item())
                 sums["total"] += float(total.item())
                 if self.global_step % self.config.log_every == 0 or diag:
+                    tril5 = out5.signed_tril if hasattr(out5, "signed_tril") else out5.scale_tril
+                    tril15 = out15.signed_tril if hasattr(out15, "signed_tril") else out15.scale_tril
                     rec = {
                         "global_step": self.global_step,
                         "epoch": epoch,
@@ -295,8 +357,8 @@ class MultiTaskTrainer:
                         "raw_grad_norm": pre_clip,
                         "clip_ratio": pre_clip / max(self.config.grad_clip, 1e-12) if self.config.grad_clip > 0 else 0.0,
                         "lr": float(self.optimizer.param_groups[0]["lr"]),
-                        "mean_scale_m5": float(torch.diagonal(out5.scale_tril, dim1=-2, dim2=-1).mean().item()),
-                        "mean_scale_m15": float(torch.diagonal(out15.scale_tril, dim1=-2, dim2=-1).mean().item()),
+                        "mean_scale_m5": float(torch.diagonal(tril5, dim1=-2, dim2=-1).mean().item()),
+                        "mean_scale_m15": float(torch.diagonal(tril15, dim1=-2, dim2=-1).mean().item()),
                         "df_m5": float(out5.df.mean().item()) if out5.df is not None else None,
                         "df_m15": float(out15.df.mean().item()) if out15.df is not None else None,
                     }
@@ -354,6 +416,8 @@ class MultiTaskTrainer:
                 "mean_raw_norm": self.grad_stats["raw_norm_sum"] / max(1, self.grad_stats["measured_steps"]),
                 "clipped_fraction": self.grad_stats["clipped_steps"] / max(1, self.grad_stats["measured_steps"]),
                 "mean_shared_cosine": self.grad_stats["cosine_sum"] / max(1, self.grad_stats["cosine_count"]),
+                "mean_update_norm": self.grad_stats["update_norm_sum"] / max(1, self.grad_stats["update_count"]),
+                "max_update_norm": self.grad_stats["update_norm_max"],
             },
         }
         _atomic_json(self.run_dir / "summary.json", summary)

@@ -6,6 +6,7 @@ from typing import Iterable
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from olm.data.encoding import decode_model
 from olm.evaluation.baselines import fit_ar1_pairs, predict_ar1
@@ -81,22 +82,38 @@ def _variogram_rows(x: np.ndarray) -> np.ndarray:
 COORDS = ("open", "high", "low", "close")
 
 
-def decode_coords(normalizer, coords: np.ndarray, prev_close: np.ndarray) -> np.ndarray:
-    raw = normalizer.inverse(np.asarray(coords, dtype=np.float64))
+def decode_coords(normalizer, coords: np.ndarray, prev_close: np.ndarray,
+                  normalized: bool = True) -> np.ndarray:
+    values = np.asarray(coords, dtype=np.float64)
+    raw = normalizer.inverse(values) if normalized else values
     return decode_model(raw, np.asarray(prev_close, dtype=np.float64))
+
+
+def _positive_wicks(coords: torch.Tensor) -> torch.Tensor:
+    positive = coords.clone()
+    positive[..., 2:4] = F.softplus(coords[..., 2:4]) - 1e-8
+    return positive
 
 
 def _apply_coordinate_scales(out, factors) -> None:
     """Apply mean-preserving per-coordinate covariance calibration.
 
-    Component locations are left unchanged; each Cholesky row is multiplied
-    by its coordinate factor. The resulting covariance is D Sigma D, which
-    keeps every component's mean and positive-definite Cholesky structure but
-    intentionally changes marginal scales and correlations. This is a
-    variance/interval calibration, not a refit of component locations. An
-    earlier experiment also scaled loc - mean; it degraded held-out NLL more
-    than scale-only calibration without improving coverage, so it is not used.
+    Component locations and wick means are left unchanged; each Cholesky row is
+    multiplied by its coordinate factor. The resulting covariance is D Sigma D,
+    which keeps every component's mean and positive-definite Cholesky structure
+    but intentionally changes marginal scales and correlations. For the
+    structured head, Gamma shape is divided by s^2 and the rate is recomputed
+    from the unchanged mean, so the wick mean is preserved and only its spread
+    changes. This is a variance/interval calibration, not a refit of locations
+    and not a change of variable, so no log-Jacobian is applied. An earlier
+    experiment also scaled loc - mean; it degraded held-out NLL more than
+    scale-only calibration without improving coverage, so it is not used.
     """
+    if hasattr(out, "signed_tril"):
+        out.coordinate_scales = torch.as_tensor(
+            factors, dtype=out.signed_tril.dtype, device=out.signed_tril.device
+        )
+        return
     factor_tril = torch.as_tensor(factors, dtype=out.scale_tril.dtype, device=out.scale_tril.device)
     factor_tril = factor_tril.view(*([1] * (out.scale_tril.ndim - 2)), 4, 1)
     out.scale_tril = out.scale_tril * factor_tril
@@ -156,7 +173,8 @@ def _empty_accumulator() -> dict:
 def evaluate_task(model, loader: Iterable, normalizer, task: str, ar1,
                   samples: int = 64, device: str = "cpu", seed: int = 7,
                   covariance_scale: float = 1.0,
-                  coordinate_scales: list[float] | None = None) -> dict:
+                  coordinate_scales: list[float] | None = None,
+                  return_per_observation: bool = False) -> dict:
     """Evaluate one task after the normalizer and wick Jacobians are applied.
 
     All metrics are weighted by valid targets, not by windows.  This matters
@@ -196,13 +214,21 @@ def evaluate_task(model, loader: Iterable, normalizer, task: str, ar1,
             out = model.forward_task(batch, task)
             if coordinate_scales is not None:
                 _apply_coordinate_scales(out, coordinate_scales)
-            elif covariance_scale != 1.0:
+            elif covariance_scale != 1.0 and hasattr(out, "scale_tril"):
                 # Scalar covariance diagnostic; coordinate calibration below is
                 # the mean-preserving transform used for reports.
                 out.scale_tril = out.scale_tril * float(covariance_scale)
             nll_values = encoded_candle_nll_values(out, target, normalizer)
             nll_encoded = masked_mean(nll_values, mask_device)
-            crps_encoded = masked_crps(out, target, mask_device)
+            if hasattr(out, "marginal_crps"):
+                raw_for_crps = target * torch.as_tensor(
+                    normalizer.std, dtype=target.dtype, device=target.device
+                ) + torch.as_tensor(normalizer.mean, dtype=target.dtype, device=target.device)
+                crps_encoded = masked_mean(
+                    out.marginal_crps(_positive_wicks(raw_for_crps)).mean(dim=-1), mask_device
+                )
+            else:
+                crps_encoded = masked_crps(out, target, mask_device)
             nll_price = masked_mean(
                 price_space_nll_values(out, target, batch["target_prices"].to(device), normalizer),
                 mask_device,
@@ -213,9 +239,13 @@ def evaluate_task(model, loader: Iterable, normalizer, task: str, ar1,
             flat_prev = batch["target_prev_close"].reshape(b * t).to(device)
             actual_all = batch["target_prices"].reshape(b * t, 4).cpu().numpy()
             prev_all = flat_prev.cpu().numpy()
-            mean_all = decode_coords(normalizer, mean.cpu().numpy(), prev_all)
-            dom_all = decode_coords(normalizer, dominant.cpu().numpy(), prev_all)
-            sample_all = decode_coords(normalizer, sam.cpu().numpy(), prev_all[:, None])
+            structured = hasattr(out, "signed_tril")
+            mean_all = decode_coords(normalizer, mean.cpu().numpy(), prev_all,
+                                     normalized=not structured)
+            dom_all = decode_coords(normalizer, dominant.cpu().numpy(), prev_all,
+                                    normalized=not structured)
+            sample_all = decode_coords(normalizer, sam.cpu().numpy(), prev_all[:, None],
+                                       normalized=not structured)
             prev_coords_all = batch["x"].reshape(b * t, 4).cpu().numpy()
             ar1_all = decode_coords(normalizer, predict_ar1(ar1, prev_coords_all), prev_all)
             actual = actual_all[valid]
@@ -238,7 +268,17 @@ def evaluate_task(model, loader: Iterable, normalizer, task: str, ar1,
             mae_persist_rows.append(mae_persist_row)
             mae_ar1_rows.append(mae_ar1_row)
             nll_rows.append(nll_values[mask_device].detach().cpu().numpy())
-            crps_encoded_rows.append(gaussian_mixture_crps(out, target).mean(dim=-1).reshape(-1)[valid])
+            if hasattr(out, "marginal_crps"):
+                raw_coords = target * torch.as_tensor(
+                    normalizer.std, dtype=target.dtype, device=target.device
+                ) + torch.as_tensor(normalizer.mean, dtype=target.dtype, device=target.device)
+                crps_encoded_rows.append(
+                    out.marginal_crps(_positive_wicks(raw_coords)).mean(dim=-1).reshape(-1)[valid]
+                )
+            else:
+                crps_encoded_rows.append(
+                    gaussian_mixture_crps(out, target).mean(dim=-1).reshape(-1)[valid]
+                )
             acc["mae_dom_sum"] += float(np.abs(dom_prices - actual).mean(axis=1).sum())
             acc["mae_persist_sum"] += float(np.abs(persist - actual).mean(axis=1).sum())
             acc["mae_ar1_sum"] += float(np.abs(ar1_prices - actual).mean(axis=1).sum())
@@ -293,7 +333,8 @@ def evaluate_task(model, loader: Iterable, normalizer, task: str, ar1,
             acc["variogram_sum"] += float(variogram.sum())
             variogram_score_rows.append(variogram)
             probs_all = out.component_probs().reshape(b * t, -1)
-            scales_all = torch.diagonal(out.scale_tril, dim1=-2, dim2=-1).reshape(b * t, -1)
+            tril = out.signed_tril if hasattr(out, "signed_tril") else out.scale_tril
+            scales_all = torch.diagonal(tril, dim1=-2, dim2=-1).reshape(b * t, -1)
             probs = probs_all[mask_device.reshape(-1)]
             scales = scales_all[mask_device.reshape(-1)]
             acc["scale_sum"] += float(scales.mean().item()) * n_valid
@@ -302,7 +343,7 @@ def evaluate_task(model, loader: Iterable, normalizer, task: str, ar1,
             acc["weight_min"] = min(acc["weight_min"], float(probs.min().item()))
             acc["weight_max"] = max(acc["weight_max"], float(probs.max().item()))
             condition = torch.linalg.cond(
-                out.scale_tril.reshape(b * t, -1, 4, 4)[mask_device.reshape(-1)]
+                tril.reshape(b * t, -1, tril.shape[-2], tril.shape[-1])[mask_device.reshape(-1)]
             )
             acc["condition_max"] = max(acc["condition_max"], float(condition.max().item()))
             acc["entropy_sum"] += float((-(probs * torch.log(probs.clamp_min(1e-12))).sum(-1)).sum().item())
@@ -379,4 +420,19 @@ def evaluate_task(model, loader: Iterable, normalizer, task: str, ar1,
             "names": list(COORDS),
         },
     }
+    if return_per_observation:
+        # Chronological, target-weighted arrays for paired model comparisons.
+        # Every valid target appears exactly once, in loader order.
+        result["per_observation"] = {
+            "nll": np.concatenate(nll_rows) if nll_rows else np.empty(0),
+            "crps": np.concatenate(crps_rows) if crps_rows else np.empty(0),
+            "crps_encoded": np.concatenate(crps_encoded_rows) if crps_encoded_rows else np.empty(0),
+            "mae": mae_values,
+            "mae_persistence": mae_persist_values,
+            "mae_ar1": mae_ar1_values,
+            "coverage_50": np.concatenate(cov50_rows) if cov50_rows else np.empty(0),
+            "coverage_90": np.concatenate(cov90_rows) if cov90_rows else np.empty(0),
+            "energy": np.concatenate(energy_rows) if energy_rows else np.empty(0),
+            "variogram": np.concatenate(variogram_score_rows) if variogram_score_rows else np.empty(0),
+        }
     return result

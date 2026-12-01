@@ -40,9 +40,9 @@ def test_mixture_density_matches_multivariate_normal():
 def test_candle_space_jacobian():
     coords = torch.tensor([[0.0, 0.0, 0.0, 0.0]])
     correction = MixtureDensityHead.candle_space_log_prob(torch.tensor([1.0]), coords)
-    # u = softplus(a) - eps, so log p(u) = log p(a) + log sigmoid(a).
-    # At a=0 the two wick corrections are each -log(2).
-    assert abs(float(correction) - (1.0 - 2 * math.log(2.0))) < 1e-5
+    # u = softplus(a) - eps, so log p(u) = log p(a) - log sigmoid(a).
+    # At a=0 the two wick corrections are each +log(2).
+    assert abs(float(correction) - (1.0 + 2 * math.log(2.0))) < 1e-5
 
 
 def test_loss_backpropagates(tiny_model_config, tiny_batch):

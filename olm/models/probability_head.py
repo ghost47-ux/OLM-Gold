@@ -188,8 +188,9 @@ class MixtureDensityHead(nn.Module):
         """Convert log p(a_u, a_d) to log p(u, d) with the Jacobian correction.
 
         u = softplus(a_u) - eps, so du/da_u = sigmoid(a_u) and
-        log p(u) = log p(a_u) + log sigmoid(a_u).  The normalizer and the full
+        p(u) = p(a_u) / sigmoid(a_u), hence
+        log p(u) = log p(a_u) - log sigmoid(a_u).  The normalizer and the full
         price-space Jacobian are handled by olm.multitask.scoring.
         """
         log_scale = F.logsigmoid(model_coords[..., 2:4])
-        return model_log_prob + log_scale.sum(dim=-1)
+        return model_log_prob - log_scale.sum(dim=-1)
