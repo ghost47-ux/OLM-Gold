@@ -38,7 +38,7 @@ class MultiTaskOLM(nn.Module):
                 d, config.signed_components, config.wick_components,
                 config.signed_init_g, config.signed_init_b, config.signed_min_scale,
                 config.wick_mean_init, config.wick_min_shape, config.dropout,
-                config.wick_zero_prob_init,
+                config.wick_zero_prob_init, wick_ladder=config.wick_ladder,
             )
         else:
             head_factory = lambda: MixtureDensityHead(

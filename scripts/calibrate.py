@@ -12,7 +12,7 @@ from olm.multitask.config import config_from_checkpoint
 from olm.multitask.data import load_multitask_data
 from olm.multitask.evaluation import _apply_coordinate_scales
 from olm.multitask.model import build_multitask_model
-from olm.multitask.scoring import encoded_candle_nll_values, masked_mean
+from olm.multitask.scoring import common_candle_nll_values, masked_mean
 
 GRID = (0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0)
 ROUNDS = 3
@@ -30,7 +30,7 @@ def task_nll(model, loader, normalizer, task, factors, device):
             mask = mask.to(device=device, dtype=torch.bool)
             out = model.forward_task(batch, task)
             _apply_coordinate_scales(out, factors)
-            values = encoded_candle_nll_values(out, target, normalizer)
+            values = common_candle_nll_values(out, target, normalizer)
             total += float(masked_mean(values, mask).item()) * int(mask.sum())
             count += int(mask.sum())
     return total / max(count, 1)

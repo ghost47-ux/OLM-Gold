@@ -85,7 +85,7 @@ Each task term is normalized by its number of valid masked targets, so unequal M
 
 ### Gaussian mixture
 
-`K=4`, full covariance via `scale_tril = diag(softplus(raw_diag) + min_scale) + strictly_lower(raw)`. The diagonal floor prevents singular covariance. This is the current selected family after a pilot comparison.
+`K=4`, full covariance via `scale_tril = diag(softplus(raw_diag) + min_scale) + strictly_lower(raw)`. The diagonal floor prevents singular covariance. This is the **likelihood reference** and retains the encoded-coordinate density/Jacobian. It is no longer the primary development candidate; the structured hurdle-Gamma head is primary (see `FINAL_REPORT.md`).
 
 ### Structured signed + hurdle-Gamma head
 
@@ -112,13 +112,13 @@ with the appropriate Student-t normalizer. Sampling uses a Gamma draw for the ch
 
 ## 8. Validation and selection
 
-Validation is one-step teacher-forced only. No free-running rollout training and no scheduled sampling are used. Checkpoint selection uses mean validation NLL:
+Validation is one-step teacher-forced only. No free-running rollout training and no scheduled sampling are used. Checkpoint selection uses mean validation **common-measure** NLL:
 
 ```
-score = 0.5 * (NLL_M5 + NLL_M15)
+score = 0.5 * (NLL_common_M5 + NLL_common_M15)
 ```
 
-NLL is the proper likelihood objective, is stable under rare tail draws, and is measured on the selection subset only. Sample CRPS, exact encoded CRPS, coverage, width and PIT are reported for diagnosis, not used to pick the checkpoint. The earlier combined sample-CRPS/coverage score was rejected after a rare wick draw selected an early, worse-likelihood checkpoint.
+The common measure scores `(g,b)` on the same continuous measure for both heads, then decomposes each wick into the exact `W <= 1e-7` event plus the conditional positive density. The positive density is the original unconditional positive density and already integrates to `1 - P(event)`; it must **not** be multiplied by another `(1 - event)` factor. The encoded-coordinate NLL is retained as `nll`/`nll_encoded_candle` but is not comparable across heads. Sample CRPS, price-space CRPS, coverage, width and PIT are reported for diagnosis, not used to pick the checkpoint. The earlier combined sample-CRPS/coverage score was rejected after a rare wick draw selected an early, worse-likelihood checkpoint.
 
 Validation is split chronologically into selection, calibration_fit and calibration_assess target sets with zero target overlap. Checkpoint selection uses only selection; calibration factors are fitted only on calibration_fit and assessed only on calibration_assess. The test split remains sealed.
 
@@ -126,8 +126,19 @@ Validation is split chronologically into selection, calibration_fit and calibrat
 
 Calibration is fitted on calibration_fit and assessed on calibration_assess. It is mean-preserving: component locations, wick means and mixture weights are unchanged. For the Gaussian/structured signed covariance, each Cholesky row is multiplied by a per-coordinate factor; if the original covariance is Sigma = L L^T and D = diag(factors), the calibrated covariance is D Sigma D. For the structured hurdle-Gamma, shape is divided by `s^2` and the rate is recomputed from the unchanged mean, so the wick mean is preserved and only its variance changes. This is a variance/interval calibration, not a change of variable, so no log-Jacobian is applied. It preserves positive-definite Cholesky structure but intentionally changes marginal scales and correlations, so joint scores are recomputed rather than assumed.
 
-The earlier affine variant also scaled component locations about the mixture mean. It made a coordinate-wise affine transform mathematically exact but degraded held-out NLL substantially on both seeds, so it was rejected. Scale-only calibration improved assessment NLL and exact CRPS for both seeds and put aggregate marginal coverage@90 at 0.919-0.948 and per-coordinate close coverage at 0.899-0.961. It does not make the joint 90% region calibrated: joint coverage@90 is 0.766-0.844 across heads and seeds, and the seed-11 ordering reverses the seed-7 ordering. Factors are frozen per run; they are not fitted on test.
+The earlier affine variant also scaled component locations about the mixture mean. It made a coordinate-wise affine transform mathematically exact but degraded held-out NLL substantially on both seeds, so it was rejected.
+
+**Status after the 2026-12-01 likelihood corrections:** the old calibration factors above were fitted under the old encoded/price scoring and are retained only as experiment history. They are not applied to the final reported scores. The final evaluation reports uncalibrated coverage and widths. Any future calibration must be refitted on `calibration_fit` and assessed on `calibration_assess`; it must never use the test split.
 
 ## 10. Historical hierarchy (obsolete)
 
 The `olm/models/olm.py` parent-child implementation and the hierarchy docs/checkpoints are retained only as research history. Its M5 decoder was conditioned on a completed M15 parent, which supplied future information to the child and makes its M5 results unsuitable as evidence for clean independent M5 skill. Do not use that checkpoint for the current model claims.
+
+## 11. Corrected 2026-12-01 likelihood audit
+
+The current implementation fixes two defects that invalidated earlier likelihood comparisons:
+
+1. **Price Jacobian sign.** The coordinate map `(g,b,u,d)->(O,C,H,L)` contributes `+log O + log H + log L + log C` to the price NLL, plus `logsigmoid(a_u)+logsigmoid(a_d)+log(std_u)+log(std_d)` for the Gaussian encoded head. The old code subtracted Jacobians. `scripts/audit_likelihood.py` checks the determinant against the closed form and checks the price NLL against a manual calculation.
+2. **No second hurdle factor.** In the common measure, the positive wick branch is the original unconditional positive density. It already integrates to `1 - P(event)`. Adding or subtracting `log(1 - event)` normalizes it twice and artificially improves both heads. This factor has been removed; `COMMON_ZERO_EPS=1e-7`.
+
+Checkpoint selection now uses the common NLL. The structured head is the primary development candidate; the Gaussian is the likelihood reference. `FINAL_REPORT.md` contains the final three-seed assessment numbers, the corrected range diagnostics and the limitations (atom overprediction, under-covered extreme tails, M15 high-volatility width, no test/free-running/weekend evidence).

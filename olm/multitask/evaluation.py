@@ -11,8 +11,8 @@ import torch.nn.functional as F
 from olm.data.encoding import decode_model
 from olm.evaluation.baselines import fit_ar1_pairs, predict_ar1
 from olm.multitask.scoring import (
-    encoded_candle_nll_values, gaussian_mixture_crps, masked_crps,
-    masked_mean, price_space_nll_values,
+    common_candle_nll_values, encoded_candle_nll_values, gaussian_mixture_crps,
+    masked_crps, masked_mean, price_space_nll_values,
 )
 
 
@@ -140,6 +140,7 @@ def _empty_accumulator() -> dict:
         "count": 0,
         "batches": 0,
         "nll_sum": 0.0,
+        "nll_common_sum": 0.0,
         "nll_price_sum": 0.0,
         "mae_sum": 0.0,
         "mae_dom_sum": 0.0,
@@ -188,6 +189,7 @@ def evaluate_task(model, loader: Iterable, normalizer, task: str, ar1,
     per_coord_pit = np.zeros(4, dtype=np.float64)
     crps_values: list[np.ndarray] = []
     nll_rows: list[np.ndarray] = []
+    nll_common_rows: list[np.ndarray] = []
     mae_rows: list[np.ndarray] = []
     mae_persist_rows: list[np.ndarray] = []
     mae_ar1_rows: list[np.ndarray] = []
@@ -220,6 +222,8 @@ def evaluate_task(model, loader: Iterable, normalizer, task: str, ar1,
                 out.scale_tril = out.scale_tril * float(covariance_scale)
             nll_values = encoded_candle_nll_values(out, target, normalizer)
             nll_encoded = masked_mean(nll_values, mask_device)
+            nll_common_values = common_candle_nll_values(out, target, normalizer)
+            nll_common = masked_mean(nll_common_values, mask_device)
             if hasattr(out, "marginal_crps"):
                 raw_for_crps = target * torch.as_tensor(
                     normalizer.std, dtype=target.dtype, device=target.device
@@ -258,6 +262,7 @@ def evaluate_task(model, loader: Iterable, normalizer, task: str, ar1,
             acc["count"] += n_valid
             acc["batches"] += 1
             acc["nll_sum"] += float(nll_encoded.item()) * n_valid
+            acc["nll_common_sum"] += float(nll_common.item()) * n_valid
             acc["nll_price_sum"] += float(nll_price.item()) * n_valid
             acc["crps_encoded_sum"] += float(crps_encoded.item()) * n_valid
             mae_row = np.abs(mean_prices - actual).mean(axis=1)
@@ -268,6 +273,7 @@ def evaluate_task(model, loader: Iterable, normalizer, task: str, ar1,
             mae_persist_rows.append(mae_persist_row)
             mae_ar1_rows.append(mae_ar1_row)
             nll_rows.append(nll_values[mask_device].detach().cpu().numpy())
+            nll_common_rows.append(nll_common_values[mask_device].detach().cpu().numpy())
             if hasattr(out, "marginal_crps"):
                 raw_coords = target * torch.as_tensor(
                     normalizer.std, dtype=target.dtype, device=target.device
@@ -362,6 +368,7 @@ def evaluate_task(model, loader: Iterable, normalizer, task: str, ar1,
         "batches": int(acc["batches"]),
         "nll": acc["nll_sum"] / n,
         "nll_encoded_candle": acc["nll_sum"] / n,
+        "nll_common": acc["nll_common_sum"] / n,
         "nll_price_space": acc["nll_price_sum"] / n,
         "mae": acc["mae_sum"] / n,
         "mae_dominant": acc["mae_dom_sum"] / n,
@@ -379,6 +386,7 @@ def evaluate_task(model, loader: Iterable, normalizer, task: str, ar1,
             )
             for name, rows, block in (
                 ("nll", nll_rows, block_length),
+                ("nll_common", nll_common_rows, block_length),
                 ("crps", crps_rows, block_length),
                 ("crps_encoded", crps_encoded_rows, block_length),
                 ("mae", mae_rows, block_length),
@@ -425,6 +433,7 @@ def evaluate_task(model, loader: Iterable, normalizer, task: str, ar1,
         # Every valid target appears exactly once, in loader order.
         result["per_observation"] = {
             "nll": np.concatenate(nll_rows) if nll_rows else np.empty(0),
+            "nll_common": np.concatenate(nll_common_rows) if nll_common_rows else np.empty(0),
             "crps": np.concatenate(crps_rows) if crps_rows else np.empty(0),
             "crps_encoded": np.concatenate(crps_encoded_rows) if crps_encoded_rows else np.empty(0),
             "mae": mae_values,

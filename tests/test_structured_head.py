@@ -225,7 +225,7 @@ def test_price_space_nll_is_the_price_density_transform():
     price_nll = price_space_nll_values(
         out, target_z, torch.as_tensor(prices, dtype=torch.float32), normalizer,
     )
-    expected = -out.log_prob_candle(x) - torch.log(
+    expected = -out.log_prob_candle(x) + torch.log(
         torch.as_tensor(prices, dtype=torch.float32).clamp_min(1e-12)
     ).sum(dim=-1)
     assert torch.allclose(price_nll, expected, atol=2e-4, rtol=2e-4)
@@ -276,3 +276,116 @@ def test_coordinate_scaling_preserves_means_and_scales_spread():
         assert torch.allclose(var1, var0 * scales[coordinate].square(), atol=1e-8, rtol=1e-5)
     assert torch.isfinite(scaled_out.log_prob_candle(x)).all()
     assert torch.isfinite(scaled_out.sample_many(4, generator=torch.Generator().manual_seed(2))).all()
+
+def _model_coords(raw: torch.Tensor) -> torch.Tensor:
+    z = raw.clone()
+    z[..., 2:4] = torch.log(torch.expm1(raw[..., 2:4].clamp_min(1e-12) + 1e-8))
+    return z
+
+
+def test_common_measure_positive_wick_matches_unconditional_density():
+    from olm.multitask.scoring import (
+        COMMON_ZERO_EPS, _structured_wick_common, common_candle_nll_values,
+    )
+
+    head = _head(k=4, w=4)
+    out = head(_batch())
+    x = _positive_coords().clamp_min(1e-8)
+    x[..., 2:4] = x[..., 2:4].clamp_min(2e-6)
+    z = _model_coords(x)
+    normalizer = type("N", (), {"mean": np.zeros(4), "std": np.ones(4)})()
+    got = common_candle_nll_values(out, z, normalizer, eps=COMMON_ZERO_EPS)
+    flat = out._flattened()
+    signed, _, lpu, _, lpd = _structured_wick_common(
+        flat, x[..., 0].reshape(-1), x[..., 1].reshape(-1),
+        x[..., 2].reshape(-1), x[..., 3].reshape(-1), COMMON_ZERO_EPS,
+    )
+    expected = -(signed + lpu + lpd)
+    assert torch.allclose(got.reshape(-1), expected, atol=1e-5, rtol=1e-5)
+
+
+def test_common_measure_zero_wick_uses_event_mass_not_atom_only():
+    from olm.multitask.scoring import (
+        COMMON_ZERO_EPS, _structured_wick_common, common_candle_nll_values,
+    )
+
+    head = _head(k=4, w=4)
+    out = head(_batch())
+    x = _positive_coords().clone()
+    x[..., 2:4] = 0.0
+    z = _model_coords(x)
+    normalizer = type("N", (), {"mean": np.zeros(4), "std": np.ones(4)})()
+    got = common_candle_nll_values(out, z, normalizer, eps=COMMON_ZERO_EPS)
+    flat = out._flattened()
+    signed, eu, _, ed, _ = _structured_wick_common(
+        flat, x[..., 0].reshape(-1), x[..., 1].reshape(-1),
+        x[..., 2].reshape(-1), x[..., 3].reshape(-1), COMMON_ZERO_EPS,
+    )
+    expected = -(signed + torch.log(eu) + torch.log(ed))
+    assert torch.allclose(got.reshape(-1), expected, atol=1e-5, rtol=1e-5)
+
+
+def test_structured_common_wick_mass_is_one():
+    from olm.multitask.scoring import COMMON_ZERO_EPS
+    from olm.models.structured_head import _hurdle_log_prob
+
+    head = _head(k=4, w=4)
+    out = head(_batch())._flattened()
+    g = torch.zeros(6)
+    b = torch.zeros(6)
+    logits, shape, rate = out._u_params(g, b)
+    probs = torch.softmax(logits, -1)
+    eps = COMMON_ZERO_EPS
+    event = probs[..., 0] + (1.0 - probs[..., 0]) * (
+        probs[..., 1:] * torch.distributions.Gamma(shape, rate).cdf(
+            torch.full_like(shape, eps)
+        )
+    ).sum(-1)
+    grid = torch.logspace(np.log10(eps), np.log10(0.2), 4000)
+    density = torch.exp(_hurdle_log_prob(grid, logits[0], shape[0], rate[0]))
+    mass = float(event[0]) + float(torch.trapz(density, grid))
+    assert abs(mass - 1.0) < 0.01
+
+
+def test_gaussian_conditional_wick_mass_is_one():
+    from olm.multitask.scoring import (
+        COMMON_ZERO_EPS, _gaussian_conditional, _normal_logpdf, _inv_softplus_scalar,
+    )
+
+    torch.manual_seed(4)
+    weights = torch.tensor([[0.4, 0.6]])
+    loc = torch.zeros(1, 2, 4)
+    loc[..., 2] = -9.0
+    tril = torch.eye(4).view(1, 1, 4, 4).repeat(1, 2, 1, 1) * 0.5
+    # The conditional model is the standardized Gaussian used by the head.
+    lw, mean, sd, _ = _gaussian_conditional(
+        weights, loc, tril, torch.zeros(1, 2), [0, 1], [2]
+    )
+    eps = COMMON_ZERO_EPS
+    a_eps = _inv_softplus_scalar(eps)
+    p0 = (torch.softmax(lw, -1) * 0.5 * (
+        1.0 + torch.erf((a_eps - mean[..., 0]) / sd[..., 0] / math.sqrt(2.0))
+    )).sum(-1)
+    grid = torch.logspace(np.log10(eps), np.log10(0.2), 4000)
+    a = torch.log(torch.expm1(grid))
+    lp = torch.logsumexp(
+        lw[:, None, :] + _normal_logpdf(
+            a[None, :, None, None], mean[:, None, :, :], sd[:, None, :, :]
+        )[..., 0], dim=-1
+    ) - torch.nn.functional.logsigmoid(a)[None, :]
+    mass = float(p0[0]) + float(torch.trapz(torch.exp(lp[0]), grid))
+    assert abs(mass - 1.0) < 0.01
+
+
+def test_wick_ladder_initialization_and_passthrough():
+    torch.manual_seed(7)
+    head = StructuredCandleHead(
+        16, signed_components=4, wick_components=4, wick_ladder=True,
+    )
+    assert head.wick_mean_multiplier.shape == (4,)
+    assert head.wick_shape_offset.shape == (4,)
+    out = head(_batch())
+    assert out.wick_mean_multiplier is not None
+    assert out.wick_shape_offset is not None
+    assert out.wick_mean_multiplier.shape == (4,)
+    assert torch.isfinite(out.sample_many(3, generator=torch.Generator().manual_seed(2))).all()

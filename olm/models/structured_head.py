@@ -81,14 +81,26 @@ def _hurdle_mean(logits: torch.Tensor, shape: torch.Tensor, rate: torch.Tensor) 
     return (weights * _gamma_mean(shape, rate)).sum(dim=-1)
 
 
+def _inv_softplus(value: float) -> float:
+    """Inverse of softplus for a positive initialization target."""
+    return math.log(math.expm1(max(float(value), 1e-8)))
+
+
 def _wick_params(net: nn.Module, features: torch.Tensor, wick_components: int,
-                 wick_mean_init: float, min_shape: float
+                 wick_mean_init: float, min_shape: float,
+                 mean_multiplier: torch.Tensor | None = None,
+                 shape_offset: torch.Tensor | None = None,
                  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     raw = net(features)
     n = wick_components
     logits = raw[..., : n + 1]
     log_mean = math.log(wick_mean_init) + raw[..., n + 1 : 1 + 2 * n].clamp(-8.0, 8.0)
-    shape = min_shape + F.softplus(raw[..., 1 + 2 * n :])
+    if mean_multiplier is not None:
+        log_mean = log_mean + mean_multiplier.log()
+    shape_raw = raw[..., 1 + 2 * n :]
+    if shape_offset is not None:
+        shape_raw = shape_raw + shape_offset
+    shape = min_shape + F.softplus(shape_raw)
     rate = shape / log_mean.exp().clamp_min(1e-12)
     return logits, shape, rate
 
@@ -192,7 +204,8 @@ class StructuredCandleHead(nn.Module):
                  wick_components: int = 2, signed_init_g: float = 2.5e-4,
                  signed_init_b: float = 8.0e-4, signed_min_scale: float = 1e-4,
                  wick_mean_init: float = 2.0e-4, min_shape: float = 0.05,
-                 dropout: float = 0.0, zero_prob_init: float = 0.12) -> None:
+                 dropout: float = 0.0, zero_prob_init: float = 0.12,
+                 wick_ladder: bool = False) -> None:
         super().__init__()
         if signed_components < 1 or wick_components < 1:
             raise ValueError("component counts must be positive")
@@ -209,6 +222,22 @@ class StructuredCandleHead(nn.Module):
         self.wick_mean_init = float(wick_mean_init)
         self.min_shape = float(min_shape)
         self.zero_prob_init = float(zero_prob_init)
+        self.wick_ladder = bool(wick_ladder)
+        if self.wick_ladder and self.wick_components > 1:
+            mean_multiplier = torch.logspace(
+                math.log10(0.45), math.log10(3.0), self.wick_components
+            )
+            shape_targets = torch.logspace(
+                math.log10(0.30), math.log10(2.8), self.wick_components
+            )
+            shape_offset = torch.tensor(
+                [_inv_softplus(float(value) - self.min_shape) for value in shape_targets]
+            )
+        else:
+            mean_multiplier = torch.ones(self.wick_components)
+            shape_offset = torch.zeros(self.wick_components)
+        self.register_buffer("wick_mean_multiplier", mean_multiplier, persistent=False)
+        self.register_buffer("wick_shape_offset", shape_offset, persistent=False)
         self.register_buffer("signed_scale_init", torch.tensor([signed_init_g, signed_init_b]))
         # A geometric ladder gives the initial mixture both a typical scale and
         # broad components for genuine gap/outlier returns.  Without it, a rare
@@ -279,6 +308,8 @@ class StructuredCandleHead(nn.Module):
             hidden=hidden, signed_logits=logits, signed_loc=loc, signed_tril=tril,
             u_net=self.u_net, d_net=self.d_net, wick_components=self.wick_components,
             wick_mean_init=self.wick_mean_init, min_shape=self.min_shape,
+            wick_mean_multiplier=self.wick_mean_multiplier,
+            wick_shape_offset=self.wick_shape_offset,
         )
 
 
@@ -293,6 +324,8 @@ class StructuredMixtureOutput:
     wick_components: int
     wick_mean_init: float
     min_shape: float
+    wick_mean_multiplier: torch.Tensor | None = None
+    wick_shape_offset: torch.Tensor | None = None
     family: str = "structured"
     df: None = None
     coordinate_scales: torch.Tensor | None = None
@@ -319,6 +352,8 @@ class StructuredMixtureOutput:
             signed_tril=tril,
             u_net=self.u_net, d_net=self.d_net, wick_components=self.wick_components,
             wick_mean_init=self.wick_mean_init, min_shape=self.min_shape,
+            wick_mean_multiplier=self.wick_mean_multiplier,
+            wick_shape_offset=self.wick_shape_offset,
             coordinate_scales=self.coordinate_scales,
         )
 
@@ -334,7 +369,8 @@ class StructuredMixtureOutput:
     def _u_params(self, g: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         features = torch.cat([self.hidden, g.unsqueeze(-1), b.unsqueeze(-1)], dim=-1)
         logits, shape, rate = _wick_params(
-            self.u_net, features, self.wick_components, self.wick_mean_init, self.min_shape
+            self.u_net, features, self.wick_components, self.wick_mean_init, self.min_shape,
+            self.wick_mean_multiplier, self.wick_shape_offset,
         )
         if self.coordinate_scales is not None:
             # Gamma variance is mean^2 / shape.  Scaling only the rate would
@@ -350,7 +386,8 @@ class StructuredMixtureOutput:
                   ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         features = torch.cat([self.hidden, g.unsqueeze(-1), b.unsqueeze(-1), u.unsqueeze(-1)], dim=-1)
         logits, shape, rate = _wick_params(
-            self.d_net, features, self.wick_components, self.wick_mean_init, self.min_shape
+            self.d_net, features, self.wick_components, self.wick_mean_init, self.min_shape,
+            self.wick_mean_multiplier, self.wick_shape_offset,
         )
         if self.coordinate_scales is not None:
             s = self.coordinate_scales[3].to(shape.device)

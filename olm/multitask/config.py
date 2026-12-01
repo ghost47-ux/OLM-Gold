@@ -36,6 +36,12 @@ class MultiTaskConfig:
     wick_mean_init: float = 2.0e-4
     wick_min_shape: float = 0.05
     wick_zero_prob_init: float = 0.12
+    # Optional component ladder for the conditional Gamma mixture.  It gives
+    # the mixture a near-zero, sharply peaked component and a broad tail
+    # component at initialization instead of starting every component at the
+    # same shape and mean.  Off by default so older checkpoints retain their
+    # exact parameterization.
+    wick_ladder: bool = False
     family: str = "gaussian"
     min_scale: float = 0.05
     init_scale: float = 0.80

@@ -52,6 +52,7 @@ def _add_shared_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--wick-mean-init", type=float, default=d.wick_mean_init)
     parser.add_argument("--wick-min-shape", type=float, default=d.wick_min_shape)
     parser.add_argument("--wick-zero-prob-init", type=float, default=d.wick_zero_prob_init)
+    parser.add_argument("--wick-ladder", action="store_true", default=d.wick_ladder)
     parser.add_argument("--min-scale", type=float, default=d.min_scale)
     parser.add_argument("--init-scale", type=float, default=d.init_scale)
     parser.add_argument("--covariance", choices=["full", "diagonal"], default=d.covariance)
@@ -91,6 +92,7 @@ def _config_from_args(args) -> MultiTaskConfig:
         signed_init_g=args.signed_init_g, signed_init_b=args.signed_init_b,
         signed_min_scale=args.signed_min_scale, wick_mean_init=args.wick_mean_init,
         wick_min_shape=args.wick_min_shape, wick_zero_prob_init=args.wick_zero_prob_init,
+        wick_ladder=args.wick_ladder,
         min_scale=args.min_scale, init_scale=args.init_scale, covariance=args.covariance,
         crps_weight=args.crps_weight, init_df=args.init_df,
         lr=args.lr, min_lr_ratio=args.min_lr_ratio, warmup_steps=args.warmup_steps,

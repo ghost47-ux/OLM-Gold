@@ -236,13 +236,15 @@ class MultiTaskTrainer:
         """Predeclared checkpoint-selection metric.
 
         Validation NLL is the proper likelihood objective and is stable under
-        finite-sample tails.  Sample-based CRPS and coverage are reported but
-        are not used to pick the checkpoint: with 32 draws their means can jump
-        when one rare wick component is sampled, which would select an
-        under-trained model.  Selection observations are disjoint from the
-        calibration-fit and calibration-assessment blocks.
+        finite-sample tails.  The common-measure NLL is used here so a Gaussian
+        density at an exact zero wick and a hurdle atom at the same zero are
+        not compared on different dominating measures.  Sample-based CRPS and
+        coverage are reported but are not used to pick the checkpoint: with 32
+        draws their means can jump when one rare wick component is sampled,
+        which would select an under-trained model.  Selection observations are
+        disjoint from the calibration-fit and calibration-assessment blocks.
         """
-        return float(0.5 * (metrics["m5"]["nll"] + metrics["m15"]["nll"]))
+        return float(0.5 * (metrics["m5"]["nll_common"] + metrics["m15"]["nll_common"]))
 
     def validate(self) -> dict:
         metrics = {}
@@ -252,9 +254,10 @@ class MultiTaskTrainer:
                 self.ar1[task], samples=self.config.eval_samples, device=self.device, seed=self.config.seed + 200,
             )
         score = self._selection_score(metrics)
-        mean_nll = 0.5 * (metrics["m5"]["nll"] + metrics["m15"]["nll"])
-        return {"score": score, "selection_metric": "mean_validation_nll",
-                "mean_nll": mean_nll, "split": "selection",
+        mean_nll = score
+        mean_nll_encoded = 0.5 * (metrics["m5"]["nll"] + metrics["m15"]["nll"])
+        return {"score": score, "selection_metric": "mean_validation_common_nll",
+                "mean_nll": mean_nll, "mean_nll_encoded": mean_nll_encoded, "split": "selection",
                 "partition": self.data.meta.get("validation_partitions", {}).get("val"),
                 "tasks": metrics}
 

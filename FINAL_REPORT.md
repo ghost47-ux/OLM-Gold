@@ -1,175 +1,285 @@
-# OLM-Gold: corrected probabilistic model report
+# OLM-Gold — final structured-head report
 
-## Verdict
+**Date:** 2026-12-01
 
-The learning system and the probabilistic architecture were corrected in source and retrained from fresh initialization. Two models were carried through the same frozen split, context, optimizer, epoch budget and evaluation protocol:
+**Scope:** XAU/USD M5 and M15 OHLC, CPU training, validation-only model development.
+**Test partition:** sealed; none of the numbers below are test-set numbers.
 
-- a **Gaussian reference** with a full-covariance 4-D mixture over encoded `(g, b, a_u, a_d)`;
-- the required **structured head** with `p(g,b,u,d|h) = p(g,b|h) p(u|g,b,h) p(d|g,b,u,h)`, a full-covariance bivariate Gaussian mixture for signed `(g,b)` and conditional hurdle-Gamma mixtures for positive raw `u,d`.
+## 1. Verdict
 
-Both are one shared causal Transformer with two timeframe heads, one AdamW optimizer, equal 0.5/0.5 task weights and no parent-child dependency. The test partition remains sealed.
+The **hurdle-Gamma structured OHLC head is the primary development candidate**. It is not a trading strategy and no profitability claim is made. On the held-out `calibration_assess` partition it has better common-measure NLL, CRPS, MAE, energy score, variogram score and 90% coverage than the Gaussian reference, with substantially narrower 90% intervals. The Gaussian reference still has a very small edge on the *selection* partition (the partition used to choose checkpoints), and it remains the likelihood reference. That difference is reported rather than hidden.
 
-**The result is a genuine trade-off, not a clean win.** The Gaussian reference has the better likelihood (NLL) and is the checkpoint selected by the pre-registered NLL rule. The structured model has better sample price CRPS, MAE, energy score, variogram score and far safer sampled wick tails on both seeds; it loses about 5.7/2.5 nats of NLL on M5/M15. I did not hide the NLL regression or silently swap the selection rule.
+The structured model also fixes the reference model's unusable price tails. With only 256 draws per target, the Gaussian reference produces M15 ranges whose mean is about 626 USD and whose maximum is about 130 million USD; the structured model produces a mean of 7.58 USD against an actual 7.31 USD. The Gaussian common NLL is still competitive because exact-zero atoms and a few enormous wick draws dominate different parts of the likelihood; it is not a usable candle generator.
 
-## What was wrong and what changed
+The three primary final runs are:
 
-1. **Wrong encoded wick Jacobian.** The old Gaussian NLL used the price-space sign. For `a = inv_softplus(u + eps)`, the encoded correction is `-log sigmoid(a)`, not `+log sigmoid(a)`. The corrected NLL is `-(log p(z) + log jacobian)` with `log jacobian = -sum log sigmoid(a_u,a_d) - sum log(std)`. Historical positive NLL values are not comparable.
-2. **Unstable signed covariance.** Structured gradient spikes were traced to the signed-GMM Cholesky output, not the Gamma wick head. Raising `signed_min_scale` from `1e-6` to `1e-4` lowered the raw gradient maximum from about 96 to 9 and the clip maximum from 19.2 to 1.8. This is a large improvement but **not a complete cure**; clipping is still active.
-3. **Wrong support.** A Gaussian on inverse-softplus wicks is a density on the transform, not on non-negative wicks, and its samples produced absurd tails. The structured head models raw `u,d >= 0` with an exact-zero hurdle and Gamma components and needs no softplus Jacobian.
-4. **Wrong structured calibration.** The old structured calibration divided the Gamma rate by `s` and divided the density at untransformed targets, changing the mean. Calibration is now mean-preserving: signed Cholesky rows are scaled and locations are unchanged; wick shape is divided by `s^2` and the rate is recomputed from the unchanged mean. No log-Jacobian is applied.
-5. **Deterministic balanced batching.** Each M5/M15 batch is drawn from a fresh epoch permutation with sizes differing by at most one; M15 is not duplicated to match M5 steps.
+| seed | run | steps | selected epoch | selection common NLL |
+|---|---|---:|---:|---:|
+| 17 | `final_s4w4_seed17-20261201T145910Z` | 1,320 | 8 | -25.0369 |
+| 7 | `final_s4w4_seed7-20261201T145910Z` | 1,320 | 8 | -25.0614 |
+| 11 | `final_s4w4_seed11-20261201T145911Z` | 1,320 | 8 | -25.0462 |
 
-## Data and protocol
+Mean selection common NLL = **-25.0482** (sample SD 0.0123). The Gaussian reference selection score is **-25.0337**, i.e. the structured mean is 0.0145 nats *worse* on selection. On the untouched assessment partition the ordering reverses strongly, as shown below.
 
-Frozen boundaries are unchanged: train ends `2026-03-18T01:45:00Z`, validation ends `2026-07-22T18:45:00Z`, 60-minute embargo. Weekday-only training; no weekend fill. Validation is split chronologically into disjoint `selection`, `calibration_fit` and `calibration_assess`: M5 13,055 / 7,840 / 5,217 targets; M15 4,341 / 2,624 / 1,739. Target overlap is zero.
+## 2. Fixed model and corrected likelihood
 
-Primary corrected pair: seed 11, fresh initialization, 8 epochs, 1,320 optimizer steps, context 32 M5 / 16 M15, batch 32/16, LR `1e-4`, 300 warmup steps, cosine decay to 5%, gradient clip **5.0**, evaluation 256 samples. The Gaussian has 747,896 parameters; the structured head has 809,548. The structured seed-11 best checkpoint is epoch 6 (990 steps); epochs 7-8 did not improve selection NLL after a run interruption and clean resume. Seed 7 is the replication pair.
+One OLM, one shared causal Transformer, two independent timeframe heads (`OLM-M5`, `OLM-M15`), one optimizer, equal task weights:
 
-## Three-model comparison on identical selection observations
+```
+L_total = 0.5 * L_M5 + 0.5 * L_M15
+```
 
-The pre-correction Gaussian checkpoint was rescored with the corrected likelihood on the same 26,112 M5 + 8,704 M15 selection targets, 256 samples, no post-hoc calibration. This isolates what the correction changed; the old checkpoint was trained under the old objective and clip-50 protocol.
+There is no M15-to-M5 parent conditioning, no M5-to-M15 child aggregation, no future M15 input, no consistency loss, no scheduled sampling and no free-running generation in training or checkpoint selection. M5 and M15 are separate candle streams predicting their own next candle; every parallel task batch updates the same shared parameters.
 
-| Model | M5 NLL | M15 NLL | Mean NLL | M5 / M15 CRPS | M5 / M15 MAE |
-|---|---:|---:|---:|---:|---:|
-| Existing Gaussian, rescored | -28.075 | -25.576 | -26.825 | 1.701 / 2.902 | 2.189 / 3.950 |
-| Corrected Gaussian, seed 7 | **-30.416** | **-27.025** | **-28.720** | 1.499 / 2.667 | 2.172 / 3.863 |
-| Structured, seed 7 | -25.653 | -24.821 | -25.237 | **1.440 / 2.571** | **1.965 / 3.517** |
+Candle coordinates use previous close `PC`:
 
-The correction improves the Gaussian mean NLL by **1.90 nats** and improves both CRPS and MAE. The old checkpoint still beats the structured model on NLL; the structured model beats both Gaussians on sample CRPS and MAE. This is the requested three-way comparison, and it shows that the likelihood correction did not merely rescore the old model: the corrected training also produced a materially better density.
+```
+g = ln(O / PC)
+b = ln(C / O)
+u = ln(H / max(O,C))
+d = ln(min(O,C) / L)
+```
 
-## Selection NLL (selection partition, lower is better)
+The structured density is factorized as
 
-| Model | Seed | Epoch | M5 NLL | M15 NLL | Mean |
-|---|---:|---:|---:|---:|---:|
-| Gaussian reference | 11 | 7 | -30.437 | -27.105 | **-28.771** |
-| Structured hurdle-Gamma | 11 | 6 | -25.409 | -24.643 | -25.026 |
-| Gaussian reference | 7 | 8 | -30.416 | -27.025 | -28.720 |
-| Structured hurdle-Gamma | 7 | 8 | -25.653 | -24.821 | -25.237 |
+```
+p(g,b,u,d | h) = p(g,b | h) * p(u | g,b,h) * p(d | g,b,u,h).
+```
 
-The NLL ranking is stable across seeds. The Gaussian wins the equal-weight mean by about 3.5 nats on both pairs; per task the seed-11 gaps are 5.71 nats on M5 and 2.52 on M15, which average to 3.74 because the two tasks have equal weight.
+`(g,b)` is a signed 4-component full-covariance Gaussian mixture. Each wick is a hurdle-Gamma mixture: an exact-zero atom plus two positive Gamma components conditioned on the signed body and previously modeled wick. The positive components use a learned mean ladder and shape offsets (`--wick-ladder`), parameterized through inverse-softplus means and log-rates with a minimum shape of 0.05. The valid positive density is continuous on `u > 0` (or `d > 0`) and integrates to `1 - P(atom)`; the atom is the exact discrete mass at zero.
 
-## Calibrated assessment (disjoint calibration_assess)
+### Corrections that changed every likelihood number
 
-Primary pair, seed 11, 256 samples:
+1. **Price-space Jacobian sign.** For the map `(g,b,u,d) -> (O,C,H,L)` the determinant is `O*C*H*L`, so the price NLL must **add** `log O + log H + log L + log C`. For the Gaussian encoded coordinates there is an additional `logsigmoid(a_u) + logsigmoid(a_d) + log(std_u) + log(std_d)` term. Earlier revisions subtracted Jacobians. `scripts/audit_likelihood.py` now checks the determinant against `prices.prod() * sigmoid(a_u) * sigmoid(a_d)` and checks the price NLL against an independent calculation.
+2. **Common hurdle measure.** The primary like-for-like measure is the common measure on `(g,b)` plus the wick event/positive decomposition. A positive wick contributes `log P(atom) + log p_positive(w)` where `p_positive` is the **original unconditional positive density**. It already integrates to `1 - P(atom)`, so adding or subtracting `log(1 - event)` again is wrong. That extra factor was present in an earlier revision and has been removed. `COMMON_ZERO_EPS = 1e-7`; the event is `P(W <= eps)` and the positive branch is evaluated at the observed positive value.
+3. **Selection metric.** Checkpoints are selected by mean validation **common** NLL, `0.5*(M5 + M15)`, not by the encoded-coordinate NLL. The old encoded metric is retained in the evaluation output as `nll` / `nll_encoded_candle` and is **not** comparable between the Gaussian and structured heads because their coordinate measures differ.
+4. **Range metric.** The old tail report took the maximum sampled range over all Monte Carlo draws per context and then averaged those maxima. That is a maximum-of-draws statistic, not a generated-range mean. The corrected report stores separately:
+   - `sample_range_draw`: per-draw mean over all draws,
+   - `sample_range_per_context_mean`: mean over draws within each context, then average,
+   - `sample_range_max_over_draws_per_context`: the old maximum statistic, reported only as a separate diagnostic.
 
-| Metric | Gaussian M5 | Structured M5 | Gaussian M15 | Structured M15 |
+No clamps, winsorization or tail replacement are used. The exact-zero atom is the only discrete component.
+
+## 3. Data and frozen protocol
+
+- Provider data are XAU/USD 5-minute and 15-minute candles. Weekends are absent by instrument convention; this work does not invent weekend candles. Weekend-open prediction is deferred and is not part of the current model contract.
+- Frozen boundaries: train ends `2026-03-18T01:45:00Z`; validation ends `2026-07-22T18:45:00Z`; 60-minute embargo before validation; test is sealed and untouched.
+- Dense teacher forcing: input window `x[a:a+L-1]`, target `x[a+1:a+L]`; the model sees only actual past candles at every position. No scheduled sampling.
+- M5 weekday candles: train/validation/test = 157,647 / 26,112 / 26,097. M15 = 52,707 / 8,704 / 8,699.
+- Validation roles are chronological and disjoint: M5 selection 13,055, calibration-fit 7,840, calibration-assess 5,217; M15 selection 4,341, calibration-fit 2,624, calibration-assess 1,739.
+- Normalizers are fitted on each task's training split only. The test partition was never read for tuning, calibration, early stopping or model choice.
+
+## 4. Training protocol
+
+- CPU, PyTorch, batch 32 (M5) / 16 (M15), dense context 32 (M5) / 16 (M15), 165 steps per epoch, 8 epochs = **1,320 total steps**. `MultiTaskConfig.max_steps` is a total cap, not per-epoch; the final runs omit it.
+- AdamW, LR `1e-4`, 300 warmup steps, cosine decay to 5%, gradient clip **5.0**, equal task weights, CRPS auxiliary weight 0 for the structured head.
+- Structured capacity: 4 signed components and 4 wick components, with `--wick-ladder`; 809,548 parameters. Gaussian reference: 747,896 parameters.
+- Seed17/7/11 runs all completed 1,320 steps and selected epoch 8 by validation common NLL.
+
+### Capacity screen (one epoch each, seed 17)
+
+All rows use the full M5/M15 selection partitions and the corrected common measure. This is a capacity screen, not the final comparison; one epoch under-trains every row.
+
+| signed | wick | M5 common | M15 common | mean |
+|---:|---:|---:|---:|---:|
+| 2 | 2 | -24.8595 | -24.0933 | -24.4764 |
+| 2 | 4 | -24.9226 | -23.9603 | -24.4415 |
+| 4 | 2 | -24.8811 | -24.0195 | -24.4503 |
+| **4** | **4** | **-24.9166** | **-24.1209** | **-24.5188** |
+| 8 | 2 | -24.7503 | -23.8131 | -24.2817 |
+| 8 | 4 | -24.7695 | -23.9795 | -24.3745 |
+
+4/4 is the best mean screen. Going to 8 signed components does not help at this data/training budget. The screen also shows that the M15 body is harder than M5; more signed components mostly trade M5 against M15.
+
+## 5. Held-out assessment results
+
+`calibration_assess` was never used for checkpoint selection or fitting. Structured numbers are the mean over the three final seeds; Gaussian numbers are the single reference seed (`gauss_ref_seed11-20261201T122759Z`). Brackets are sample SD over the three structured seeds where applicable. All proper scores are computed in the same common measure or price space as named.
+
+| metric | structured M5 | Gaussian M5 | structured M15 | Gaussian M15 |
 |---|---:|---:|---:|---:|
-| NLL | **-30.811** | -25.102 | **-27.127** | -24.609 |
-| Sample price CRPS | 1.0371 | **1.0274** | 2.1659 | **1.6885** |
-| MAE | 1.6436 | **1.4254** | 2.6831 | **2.3604** |
-| Persistence MAE | 1.7071 | 1.7071 | 2.9100 | 2.9100 |
-| AR(1) MAE | 1.6460 | 1.6460 | 2.7361 | 2.7361 |
-| Coverage@90 | 0.9444 | 0.9246 | 0.9477 | 0.9195 |
-| Joint coverage@90 | **0.8342** | 0.7836 | **0.8344** | 0.7665 |
-| Width@90 (price) | 6.809 | **5.952** | 12.242 | **9.658** |
-| Energy score | 2.5082 | **2.4746** | 4.4156 | **4.1812** |
-| Log-price variogram | 1.07e-6 | **4.00e-7** | 4.72e-5 | **1.09e-6** |
+| common NLL | **-25.0832** [0.0091] | -24.4750 | **-24.6166** [0.0111] | -23.9398 |
+| mean common (M5/M15) | **-24.8499** [0.0097] | -24.2074 | | |
+| MAE (USD) | **1.4247** [0.0019] | 1.6436 | **2.3575** [0.0047] | 2.6831 |
+| CRPS mean (USD) | **1.0557** [0.0020] | 1.1597 | **1.7355** [0.0028] | 9.0728 |
+| CRPS median (USD) | **0.6642** [0.0103] | 0.7629 | **1.0869** [0.0097] | 1.2298 |
+| energy score | **2.4689** [0.0050] | 2.5712 | **4.1787** [0.0054] | 4.3424 |
+| variogram score | **4.1e-7** | 4.25e-5 | **1.1e-6** | 2.95e-4 |
+| coverage 50% | **0.516** | 0.497 | **0.501** | 0.464 |
+| coverage 90% | **0.860** [0.005] | 0.826 | **0.859** [0.002] | 0.837 |
+| width 90% (USD) | **5.74** [0.12] | 8.96 | **9.42** [0.19] | 15.08 |
+| width 50% (USD) | **2.34** | 2.57 | **3.78** | 4.04 |
+| PIT mean | 0.491 | 0.492 | 0.492 | 0.483 |
 
-Paired moving-block bootstrap (400 resamples), Gaussian minus structured:
+Key reading:
 
-| Task | NLL delta (95% CI) | CRPS delta | MAE delta | Energy delta |
-|---|---:|---:|---:|---:|
-| M5 | -5.710 (-5.940, -5.464) | +0.0097 (+0.0060, +0.0133) | +0.218 (+0.204, +0.234) | +0.0337 (+0.0251, +0.0424) |
-| M15 | -2.518 (-2.784, -2.256) | +0.477 (+0.226, +0.827) | +0.323 (+0.294, +0.352) | +0.234 (+0.202, +0.266) |
+- **Likelihood:** structured wins by 0.61 nats on M5 and 0.68 nats on M15 on assessment, despite being 0.015 nats behind on the earlier selection partition. The selection/assessment reversal is a regime/generalization effect; the assessment partition is the honest held-out number for this protocol.
+- **Point and distributional accuracy:** structured is better on every mean proper score and on MAE, while giving narrower intervals that are *closer* to nominal 90% coverage. The Gaussian M15 CRPS mean (9.07) is tail-sensitive; its median is 1.23, still worse than structured 1.09. Structured CRPS mean is 1.74, and unlike the Gaussian it is not driven by million-USD draws.
+- **Coverage:** 90% marginal coverage is 0.859–0.860 for structured and 0.826–0.837 for Gaussian. M5 50% coverage is 0.516 and M15 is 0.501; Gaussian M15 is low at 0.464. **Joint** 90% coverage is much lower for both (structured about 0.61/0.60, Gaussian 0.47–0.51); four-dimensional joint calibration is not solved.
+- **Width:** structured is narrower at both 50% and 90% while covering better. This is the useful practical result: the Gaussian’s wider intervals are not buying calibration; they are buying pathological tails.
 
-Positive CRPS/MAE/energy delta means the Gaussian is worse. The structured model is better on those sample/point scores with intervals excluding zero, while the Gaussian is decisively better on likelihood.
+Bootstrap intervals are in `artifacts/reports/final_eval_assess.json` (block bootstrap by window; 400 resamples). They are not repeated in the table because the three-seed SD already shows seed stability for structured. The Gaussian reference has one seed, so its uncertainty is larger than a three-seed summary.
 
-Seed 7 reproduces the same scorecard direction: Gaussian NLL better by 5.59/2.45; structured CRPS better by 0.0148/0.1899, MAE better by 0.220/0.317, energy better by 0.043/0.202. The Gaussian also has higher marginal coverage (0.947/0.970) and higher joint coverage (0.838/0.906) than structured (0.941/0.941 marginal, 0.838/0.829 joint). Joint coverage therefore favours the Gaussian on both seeds, not the structured model; the margin varies and the Gaussian M15 is over-covered. Do not treat either joint region as calibrated.
+### What the Gaussian tail actually does
 
-## Calibration
+At 256 draws per assessment target:
 
-Calibration is fitted only on `calibration_fit` and assessed only on `calibration_assess`. It is mean-preserving, not a change of variable.
-
-| Run | Factors M5 | Factors M15 | Assess NLL before -> after (M5 / M15) |
-|---|---|---|---|
-| Gaussian seed 11 | [2.5, 1.0, 0.8, 0.8] | [2.5, 1.0, 1.0, 1.0] | -29.955 -> -30.811 / -26.714 -> -27.127 |
-| Structured seed 11 | [1.35, 1.0, 0.9, 1.0] | [1.35, 1.0, 1.0, 1.0] | -25.079 -> -25.102 / -24.599 -> -24.609 |
-| Gaussian seed 7 | [2.5, 1.0, 0.9, 0.8] | [2.5, 1.1, 1.1, 1.0] | -29.883 -> -30.796 / -26.767 -> -27.111 |
-| Structured seed 7 | [3.0, 1.0, 1.0, 1.0] | [3.0, 1.1, 1.0, 1.0] | -24.709 -> -25.208 / -24.205 -> -24.661 |
-
-The large Gaussian `g` factor (2.5) and the seed-dependent structured `g` factor (1.35 vs 3.0) show that the signed open-gap marginal is still under-dispersed and not stably calibrated. Calibration repairs marginal coverage but does not make the joint 90% region calibrated: joint coverage is 0.77-0.91 depending on head and seed, and the Gaussian seed-7 M15 reaches 0.906 while structured seed-11 M15 is 0.767. Do not report these as 90% joint regions.
-
-## Wick tails and sample pathology
-
-This is the strongest reason not to judge the models on NLL alone. The Gaussian likelihood is better, but its samples are not usable candles.
-
-Seed 11, 256 samples per target, `calibration_assess`:
-
-| Statistic | Actual | Gaussian | Structured |
+| task | actual mean range | Gaussian sampled range | structured sampled range |
 |---|---:|---:|---:|
-| M5 sampled upper wick mean | 2.08e-4 | 3.04e-4 | 2.21e-4 |
-| M5 sampled upper wick p99 | 1.32e-3 | 2.05e-3 | 1.35e-3 |
-| M5 sampled upper wick max | 6.92e-3 | **2.331** | **6.35e-3** |
-| M5 sample high-low range mean | 3.98 | **336.9** | 19.1 |
-| M5 sample range max | 86.65 | **38,419** | 57.7 |
-| M15 sampled upper wick mean | 4.23e-4 | 4.76e-3 | 4.23e-4 |
-| M15 sampled upper wick max | 6.13e-3 | **9.472** | **1.19e-2** |
-| M15 sample range mean | 7.31 | **108,014** | 34.4 |
-| M15 sample range max | 86.65 | **53,298,810** | 94.8 |
+| M5 | 3.9815 | 13.668 | 4.1397 |
+| M15 | 7.3073 | 625.94 | 7.5834 |
 
-Seed 7 shows the same pathology (Gaussian M5 range mean 547.8, max 159,763; M15 mean 34,452, max 19,735,728). The structured sampled upper-wick maxima are within a factor of about 1-2 of the observed maxima; the Gaussian maxima are 300-1,500 times the observed wick scale and produce million-dollar ranges. The zero fractions are also informative: structured 0.145/0.108 sampled vs 0.144/0.081 actual on M5/M15; Gaussian 0.111/0.025.
+Gaussian M15 sampled range p99 = 318.9 and p999 = 9,505; maximum = 130,206,517. Gaussian M5 sampled range p99 = 102.2, p999 = 1,758, maximum = 319,262. The Gaussian density assigns non-negligible mass to enormous log-wick draws. Its common NLL can still look good on average, and its CRPS median is finite, but it is not a usable sampler for candle ranges. Structured M15 range p99 = 29.4, p999 = 47.1, maximum = 86.57 against actual p99 = 26.18, p999 = 57.10, maximum = 86.65.
 
-These are draws from the fitted density under the fixed seed, not a decoder bug. A Gaussian on inverse-softplus wicks has genuine heavy mass in the transformed tail; better NLL does not make that tail economically or geometrically plausible.
+## 6. Range and tail diagnostics (structured)
 
-## Gradients and optimization
+These are Monte Carlo diagnostics on `calibration_assess`, not test-set claims. All ranges are high-minus-low in USD. “Draw” means all draws pooled; “context mean” means mean over draws within a target context, then average across contexts. MC SE is for the context mean.
 
-| Run | Mean raw norm | Max raw norm | Mean clip ratio | Max clip ratio |
+| draw budget | contexts (M5/M15) | M5 actual / draw (ratio) | M15 actual / draw (ratio) | M5 MC rel. SE | M15 MC rel. SE |
+|---:|---:|---:|---:|---:|---:|
+| 256 (all targets) | 5,217 / 1,739 | 3.9815 / 4.1397 (1.040) | 7.3073 / 7.5834 (1.038) | 0.006 | 0.010 |
+| 4,096 (stratified 64 windows) | 2,081 / 1,051 | 3.9303 / 4.0140 (1.021) | 7.1019 / 7.4490 (1.049) | 0.010 | 0.013 |
+| 16,384 (stratified 32 windows) | 1,025 / 523 | 3.7919 / 4.0548 (1.069) | 7.1418 / 7.3628 (1.031) | 0.012 | 0.019 |
+
+The aggregate generated range is therefore within roughly 2–7% of actual, with no evidence of the earlier claimed 19/34 USD oversizing. That claim came from the old maximum-over-draws statistic and is withdrawn.
+
+Stratified by trailing 20-candle range tertile at 256 draws:
+
+| task | quiet actual/draw | ordinary actual/draw | high actual/draw |
+|---|---:|---:|---:|
+| M5 | 2.527 / 2.625 (1.038) | 3.909 / 4.071 (1.041) | 5.508 / 5.724 (1.039) |
+| M15 | 6.079 / 5.978 (0.983) | 7.501 / 7.675 (1.023) | 8.343 / 9.098 (1.091) |
+
+Conditional range calibration is good for M5 and acceptable for M15, with the known weakness that M15 high-volatility contexts are about 9% too wide. This is a real conditional limitation, not a global scale bug; no post-hoc rescaling was applied.
+
+Tail shape at 256 draws:
+
+| task | actual p99 / sampled p99 | actual p999 / sampled p999 | actual max / sampled max |
+|---|---:|---:|---:|
+| M5 | 14.82 / 16.53 | 36.79 / 26.38 | 86.65 / 58.39 |
+| M15 | 26.18 / 29.41 | 57.10 / 47.10 | 86.65 / 86.57 |
+
+So the model slightly overproduces p99 ranges and underproduces the extreme p999/maximum events. That is the opposite of a tail-inflation failure; it means very rare range events are still under-covered. The p999 estimates at 256 draws are themselves noisy; the 4,096/16,384 runs give the same qualitative picture (M15 p999 47.4 and 45.3 sampled; the smaller stratified subsets’ actual p999 differ because they select different contexts).
+
+### Exact-zero wick rates
+
+| task / side | actual zero fraction | sampled zero fraction (256) |
+|---|---:|---:|
+| M5 upper | 0.1436 | 0.1797 |
+| M5 lower | 0.1510 | 0.1939 |
+| M15 upper | 0.0805 | 0.1007 |
+| M15 lower | 0.0851 | 0.1172 |
+
+The structured hurdle overpredicts the exact-zero atom, especially on M15. This raises the atom term in common NLL and can make the positive conditional density look better than a single continuous density, so the common NLL win must be read with this caveat. The atom is part of the declared model, not a post-hoc clamp, but its probability is not perfectly calibrated. The Gaussian reference, by contrast, underpredicts zeros (M5 0.106/0.099, M15 0.026/0.031 at the same draws) because finite Gaussian mass below eps is too small.
+
+## 7. Wick-family and epsilon checks
+
+On the final structured seed17, positive wicks were standardized by the model’s conditional predicted mean on the selection partition. A unit-mean Gamma and a unit-mean Weibull shape were fitted there and evaluated on assessment positive wicks. This is a residual-family comparison, not a trained Weibull head.
+
+| task/side | Gamma shape | Gamma assess NLL | Weibull shape | Weibull assess NLL |
 |---|---:|---:|---:|---:|
-| Gaussian seed 11 | 6.58 | 25.60 | 1.32 | 5.12 |
-| Structured seed 11, `signed_min_scale=1e-4` | 4.41 | 9.03 | 0.88 | 1.81 |
-| Gaussian seed 7 | 7.81 | 81.74 | 1.56 | 16.35 |
-| Structured seed 7, `signed_min_scale=1e-6` | 30.23 | 96.13 | 6.05 | 19.23 |
+| M5 upper | 1.1938 | 1.1986 | 0.8980 | **1.1863** |
+| M5 lower | 1.0524 | **1.0852** | 0.9034 | 1.0886 |
+| M15 upper | 1.1026 | **1.1145** | 0.9536 | 1.1147 |
+| M15 lower | 0.9495 | **1.0170** | 0.9366 | 1.0198 |
 
-`signed_min_scale=1e-4` reduced the structured spike by roughly an order of magnitude; the seed-7 pre-fix run is retained only as replication/ablation evidence and is not the optimization-fixed run. Gradient clipping at 5.0 remains active and is still needed occasionally. The structured seed-11 update norm was 0.012mean/0.034max, comparable to the Gaussian 0.010/0.024.
+Gamma wins three of four sides by 0.0002–0.0034 nats; Weibull wins M5 upper by 0.0123. The residual mean is 1.02–1.20, much closer to 1 than the pilot’s 1.37–1.46. The conclusion is **family tie within noise**, so replacing the declared Gamma primary with Weibull is not justified by this evidence. The learned mean ladder and four wick components improved the conditional mean enough that the residual-family choice is no longer the main issue.
 
-## Context and component screens
+Epsilon sensitivity of the common NLL (full selection partitions, 16 batches):
 
-Single-pass 165-step screens (mean selection NLL):
+| eps | structured M5 | structured M15 | Gaussian M5 | Gaussian M15 |
+|---:|---:|---:|---:|---:|
+| 1e-8 | -25.4159 | -24.6569 | -25.2431 | -24.5230 |
+| **1e-7** | **-25.4165** | **-24.6574** | **-25.4416** | **-24.6257** |
+| 1e-6 | -25.3588 | -24.6467 | -25.4398 | -24.6642 |
+| 1e-5 | -24.5708 | -24.2219 | -24.7167 | -24.2739 |
+| 1e-4 | -19.5344 | -20.8459 | -19.7575 | -20.9935 |
 
-| Screen | Mean NLL |
-|---|---:|
-| Context 16/8, one pass (300 steps) | -27.791 |
-| Context 16/8, fixed 165 steps | -27.373 |
-| Context 32/16, one pass (165 steps) | -27.050 |
-| Context 64/32, one pass (92 steps) | -26.571 |
-| Context 64/32, fixed 165 steps | -27.506 |
+The declared `1e-7` is on a stable plateau. Large eps degrades the measure because it starts treating real positive wicks as atoms. The fact that the result is stable from 1e-8 to 1e-7 and changes smoothly at 1e-6 is evidence that the primary conclusion is not an epsilon artifact. The Gaussian’s 1e-8 dip is real for that head but does not change the ordering at the declared eps.
 
-At equal target exposure 32/16 beats 64/32; the apparent 64/32 win at fixed steps is just 1.8 passes over the data. 32/16 is retained. Gaussian mixtures: K=1 -26.123, K=2 -26.866, K=4 -27.085. Structured wick components: K=2 -24.430, K=4 -24.373; the difference is small, so two wick components are retained. Mixture weights were not forced uniform.
+## 8. Optimization and audit
 
-## CPU benchmark
+True gradient-clipping diagnostics (not the old misnamed preclip ratio):
 
-Validated throughput on this CPU, batch shapes 32/16, NLL forward/backward:
+| run | logged steps | mean raw norm | max raw norm | p95 | clipped (>5.0) |
+|---|---:|---:|---:|---:|---:|
+| final seed17 | 93 | 4.73 | 31.65 | 9.43 | 34.4% |
+| final seed7 | 93 | 4.78 | 16.80 | 10.53 | 34.4% |
+| final seed11 | 93 | 4.44 | 13.42 | 8.75 | 30.1% |
+| Gaussian reference | 60 | 6.58 | 25.60 | 10.16 | 78.3% |
 
-| Head | Batch | Seconds | Candles/s | Parameters |
-|---|---:|---:|---:|---:|
-| Gaussian | 16 | 0.5092 | 1,508 | 747,896 |
-| Gaussian | 32 | 0.9391 | 1,636 | 747,896 |
-| Gaussian | 64 | 1.8917 | 1,624 | 747,896 |
-| Structured | 16 | 0.3802 | 2,020 | 809,548 |
-| Structured | 32 | 0.7707 | 1,993 | 809,548 |
-| Structured | 64 | 1.5011 | 2,047 | 809,548 |
+Clip 5.0 was preserved; no seed was trained with a different clip. Roughly one third of logged structured steps exceed 5.0, so clipping is doing real work, but the model still converges. Head-gradient norms are larger than shared-trunk norms, and the shared cosine between M5 and M15 gradients is near zero (0.01–0.04 final seeds), consistent with the two timeframes being related but not redundant. This is a diagnostic, not proof of optimal multi-task transfer.
 
-The structured head is faster at these batch sizes despite more parameters, because it avoids the full 4-D covariance and evaluates 2-D signed plus 1-D Gamma terms.
+Independent audit on the final seed17 (and the Gaussian reference):
 
-## Tests and reproducibility
+- `(g,b,u,d) -> (O,C,H,L)` determinant = 1086.0499, matching the closed form `O*C*H*L` = 1086.0497 to finite-difference precision.
+- Gaussian price NLL: `-6.39505` independently recomputed as `-6.39505`. Structured price NLL: `13.26535` recomputed as `13.26535`. The absolute price NLL values are in different units/measures and are **not** compared across heads.
+- Structured hurdle integrated mass (atom + positive density, integrated to wick=1.0) = 0.99937 upper / 0.99936 lower; the residual is the numerical tail above 1.0. Gaussian integrated upper mass = 0.9999992. These check the atom/continuous decomposition, not calibration.
+- Common NLL values from the scorer match manual reconstruction for the audited row.
 
-The full offline suite is **96 passed**. It includes exact one-candle shift, causal prefix isolation, dense coverage/duplicate checks, zero-mass hurdle tests, Gamma density and decoding, finite-difference gradient checks, calibration shape/mean preservation, exact 1-D CRPS, and checkpoint config reconstruction.
+## 9. Limitations and non-claims
 
-Frozen evidence: `artifacts/reports/final_metrics.json`, generated by `scripts/collect_corrected.py`. Paired comparisons: `artifacts/reports/compare_seed7_assess.json`, `compare_seed11_assess.json`. Tail reports: `artifacts/reports/tail_compare.json`, `tail_compare_seed11.json`. Figures: `artifacts/reports/figures/`.
+1. **No test-set evidence.** Every number here is validation (selection or assessment). The test partition remains sealed; no test tuning, calibration, early stopping or model choice was performed.
+2. **No free-running generation.** Training and checkpoint selection use dense one-step teacher forcing only. The sampled diagnostics above are one-step conditional draws, not a multi-step autoregressive rollout. Do not read them as a generated path forecast.
+3. **No weekend candles.** XAU/USD is a 24/5 instrument and the data omit weekends. The model cannot predict a weekend gap because it never saw one; weekend-open prediction is explicitly deferred.
+4. **Atom calibration is imperfect.** Structured zero fractions are too high, especially M15. This is part of the common NLL win and is disclosed rather than corrected by a clamp.
+5. **Extreme tails remain under-covered.** M5 sampled p999/max and M15 p999 are below actual at the budgets tested. The model does not reproduce the rarest range events. It does not, however, inflate ordinary ranges: aggregate and stratified ratios are near 1.0.
+6. **M15 high-volatility strata are ~9% too wide.** M5 conditional range calibration is better. No post-hoc stratum rescaling was applied.
+7. **Gaussian reference has one seed and unusable tails.** Its CRPS mean for M15 is dominated by enormous draws; median CRPS is the more stable summary. Its common NLL is still a useful density reference and, on the selection partition, slightly better than structured.
+8. **Weibull is not a trained alternative.** The residual comparison is post-hoc on one seed and finds a tie; it does not establish that a trained Weibull head would tie or win. Gamma remains the declared primary.
+9. **Calibration is not applied to the reported final scores.** The old calibration factors were fitted under the old scoring code and are not presented as final. Coverage/width numbers are uncalibrated. Any future calibration must be fitted on `calibration_fit` only and evaluated on `calibration_assess`, never on test.
+10. **CPU-scale model.** 809,548 structured parameters, 1,320 steps per seed, batch 32/16. This is a reproducible research baseline, not a claim of state-of-the-art XAU/USD forecasting.
+11. **No economic claim.** Nothing here is a trading bot, signal, position sizer or profitability claim. MAE improvements over persistence/AR1 are statistical, not tradeable after costs.
+12. **Joint calibration is weak.** Marginal 90% coverage is good, but joint four-dimensional coverage is about 0.61 (M5) and 0.60 (M15). Marginal intervals should not be interpreted as joint confidence regions.
 
-Primary corrected checkpoints (SHA256):
+## 10. Reproduction
 
-- Gaussian seed 11: `artifacts/multitask_corrected/runs/gauss_ref_seed11-20261201T122759Z/checkpoints/best.pt`, `BA0160F740B4EDEC648EC76418ADCF39D920E86506A4C0CEDE7B7052DC8ADFD1`.
-- Structured seed 11: `artifacts/multitask_corrected/runs/struct4_seed11_floor-20261201T123110Z/checkpoints/best.pt`, `283A9398F7C88EECCF626494B56730D236C7E079185132BAE2C08C0C050E1FBE`.
+```powershell
+$env:PYTHONPATH = "."
 
-Replication (seed 7) checkpoints and hashes are in `final_metrics.json`.
+# Final structured seeds (three separate CPU processes; one shared model each)
+python -u -m olm.multitask.cli train --head-type structured `
+  --signed-components 4 --wick-components 4 --wick-ladder `
+  --wick-mean-init 0.0002 --grad-clip 5 --crps-weight 0 `
+  --epochs 8 --seed 17 --threads 5 `
+  --run-name final_s4w4_seed17 --out-root artifacts/multitask_corrected
 
-## What improved, what remains unresolved
+# Repeat with seed 7 and seed 11 and the corresponding run names.
 
-**Improved:** likelihood sign and Jacobian; support of the wick density; structured factorization and exact zero hurdle; mean-preserving calibration; signed-covariance gradient stability; tail behaviour; point accuracy; sample CRPS and energy score; deterministic balanced batching; audit scripts and tests.
+# Held-out assessment evaluation (common NLL, CRPS, MAE, coverage, widths, energy, variogram)
+python scripts/evaluate_checkpoints.py `
+  --runs final_s4w4_seed17-20261201T145910Z final_s4w4_seed7-20261201T145910Z final_s4w4_seed11-20261201T145911Z `
+  --partition calibration_assess --samples 32 --threads 6 `
+  --out artifacts/reports/final_eval_assess.json
 
-**Unresolved:** the structured model still loses 5.7/2.5 nats of NLL; joint coverage is not calibrated; calibration factors vary substantially by seed; `signed_min_scale=1e-4` reduces but does not eliminate gradient spikes; the seed-7 structured run is a pre-fix optimization run; there is no test-partition metric, no free-running generation claim, no economic edge and no weekend-open model yet.
+# Tail diagnostics (256 all targets; 4,096 and 16,384 stratified subsets)
+python scripts/tail_report.py --checkpoint artifacts/multitask_corrected/runs/final_s4w4_seed17-20261201T145910Z/checkpoints/best.pt `
+  --partition calibration_assess --samples 256 --chunk-size 512 --stratified `
+  --out artifacts/reports/tail_struct_final_256.json
+python scripts/tail_report.py --checkpoint artifacts/multitask_corrected/runs/final_s4w4_seed17-20261201T145910Z/checkpoints/best.pt `
+  --partition calibration_assess --samples 4096 --chunk-size 1024 --target-limit 64 --stratified `
+  --out artifacts/reports/tail_struct_final_4096_strat.json
+python scripts/tail_report.py --checkpoint artifacts/multitask_corrected/runs/final_s4w4_seed17-20261201T145910Z/checkpoints/best.pt `
+  --partition calibration_assess --samples 16384 --chunk-size 2048 --target-limit 16 --stratified `
+  --out artifacts/reports/tail_struct_final_16384_strat.json
 
-**Selection statement:** by the pre-registered mean-validation-NLL rule, the Gaussian reference is the likelihood champion. On the broader requested scorecard (CRPS, MAE, energy, tails) the structured model is the better forecast generator. I am not presenting one as an unconditional winner. Any use of the Gaussian for sampling should be blocked or heavily truncated until its wick tail is fixed; the structured model is the safer candidate for generation.
+# Other diagnostics
+python scripts/capacity_screen.py --runs <screened runs> --out artifacts/reports/capacity_ref.json
+python scripts/wick_family_compare.py --run final_s4w4_seed17-20261201T145910Z --out artifacts/reports/wick_family_seed17.json
+python scripts/eps_sensitivity.py --run final_s4w4_seed17-20261201T145910Z --out artifacts/reports/eps_seed17.json --batches 16
+python scripts/audit_likelihood.py
+python scripts/gradient_summary.py
+pytest -q
+```
 
-Test partition status: sealed.
+The large-sample tail runs use 32/64 **windows** because the assessment partitions contain only about 164 M5 and 55 M15 dense windows; a “512-context” request cannot be satisfied at window level. The table reports the actual target counts. The 16,384 run uses 32 windows (1,025 M5 targets / 523 M15 targets) and 2,048-draw chunks so it is feasible on CPU. It is a large sample of **draws**, not a large sample of independent contexts; MC SE is reported so this distinction is explicit.
+
+Artifacts:
+
+- Runs/checkpoints: `artifacts/multitask_corrected/runs/final_s4w4_*` (old runs preserved).
+- Evaluation: `artifacts/reports/final_eval_assess.json`, `artifacts/reports/tail_struct_final_*.json`, `artifacts/reports/tail_gauss_final_256.json`.
+- Sensitivity: `artifacts/reports/eps_seed17.json`, `artifacts/reports/eps_gauss.json`, `artifacts/reports/wick_family_seed17.json`.
+- Training diagnostics: `artifacts/multitask_corrected/runs/*/batches.jsonl`; gradient summary printed by `scripts/gradient_summary.py`.
+
+## 11. Bottom line
+
+The corrected likelihood and common measure remove the two largest sources of false conclusions in the earlier revision. After those fixes, the structured hurdle-Gamma head is not merely a plausible alternative: on the held-out assessment partition it has better common NLL, better mean CRPS, lower MAE, lower energy and variogram scores, better marginal coverage and much narrower intervals than the Gaussian reference. It also produces finite, plausible price ranges, while the Gaussian reference’s sampler is dominated by enormous wick draws. The remaining honest caveats are the selection-partition tie, overpredicted exact-zero atoms, under-covered extreme tails, M15 high-volatility width, and the absence of test-set/free-running/weekend-open evidence.

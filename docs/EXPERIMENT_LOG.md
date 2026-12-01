@@ -185,10 +185,80 @@ Context 64/32 wins only when it is allowed 1.8 passes over the data; at equal ta
 
 ### Likelihood and sample-tail diagnosis
 
-The Gaussian reference has a severe sampled-wick pathology even though its NLL is better. At 256 samples on seed 11, Gaussian M5/M15 sampled upper-wick maxima were 2.331/9.472 in log units (actual 0.00692/0.00613), and sampled high-low ranges averaged 336.9/108,014 price units (actual 3.98/7.31) with maxima 38,419/53,298,810. The structured maxima were 0.00635/0.01186 with range means 19.1/34.4 and maxima 57.7/94.8. These are draws from the fitted density, not a decoding error. NLL alone cannot distinguish these behaviours, so wick tails and sample CRPS are reported alongside it.
+The Gaussian reference has a severe sampled-wick pathology even though its NLL is better. At 256 samples on seed 11, Gaussian M5/M15 sampled upper-wick maxima were 2.331/9.472 in log units (actual 0.00692/0.00613), and sampled high-low ranges averaged 336.9/108,014 price units (actual 3.98/7.31) with maxima 38,419/53,298,810. The structured maxima were 0.00635/0.01186. The "range means 19.1/34.4" recorded in this old paragraph were the mean of each context's **maximum over draws**, not the generated-range mean; that statistic is retained only as `sample_range_max_over_draws_per_context` and is **not** a range calibration result. The corrected final structured range means are 4.14 / 7.58 USD against actual 3.98 / 7.31 USD at 256 draws (see `FINAL_REPORT.md`). NLL alone cannot distinguish these behaviours, so wick tails and sample CRPS are reported alongside it.
 
 The exact encoded CRPS values are not comparable across heads: the Gaussian score is in transformed candle coordinates while the structured score is in raw positive-wick coordinates. Price-space sample CRPS is the comparable score and is reported separately.
 
 ### Superseded history
 
 The older dense table (NLL around 11, positive) is retained only to show the pre-fix scoring defect. Its calibration, coverage and bootstrap numbers are not current evidence. The old hierarchy runs below are also obsolete.
+
+## Corrected likelihood rerun — final three-seed structured evaluation (2026-12-01)
+
+This section supersedes all earlier dense numbers. The price Jacobian now adds `log O + log H + log L + log C` (plus Gaussian softplus/std terms), the common-measure positive wick density is no longer multiplied by an extra `(1-event)` factor, and checkpoint selection uses the mean **common** NLL. See `FINAL_REPORT.md` for the authoritative write-up.
+
+### Corrected capacity screen (one epoch, seed 17, full selection partitions)
+
+| signed | wick | M5 common | M15 common | mean |
+|---:|---:|---:|---:|---:|
+| 2 | 2 | -24.8595 | -24.0933 | -24.4764 |
+| 2 | 4 | -24.9226 | -23.9603 | -24.4415 |
+| 4 | 2 | -24.8811 | -24.0195 | -24.4503 |
+| **4** | **4** | **-24.9166** | **-24.1209** | **-24.5188** |
+| 8 | 2 | -24.7503 | -23.8131 | -24.2817 |
+| 8 | 4 | -24.7695 | -23.9795 | -24.3745 |
+
+4/4 with the wick-mean ladder is the best mean capacity at this budget; 8 signed components overfit/under-train. The screen is not the final comparison because every screen run is one epoch.
+
+### Final runs
+
+Three fresh structured seeds (17, 7, 11), 4 signed + 4 wick components, `--wick-ladder`, CRPS weight 0, clip 5.0, 8 epochs / 1,320 steps each:
+
+| seed | run | selected epoch | selection common NLL |
+|---|---|---:|---:|
+| 17 | `final_s4w4_seed17-20261201T145910Z` | 8 | -25.0369 |
+| 7 | `final_s4w4_seed7-20261201T145910Z` | 8 | -25.0614 |
+| 11 | `final_s4w4_seed11-20261201T145911Z` | 8 | -25.0462 |
+
+Gaussian reference selection score: -25.0337. Structured is 0.0145 nats worse on selection, a tie for practical purposes.
+
+### Held-out assessment (calibration_assess; never used for selection)
+
+Structured three-seed mean vs Gaussian reference:
+
+| metric | M5 structured | M5 Gaussian | M15 structured | M15 Gaussian |
+|---|---:|---:|---:|---:|
+| common NLL | **-25.0832** | -24.4750 | **-24.6166** | -23.9398 |
+| MAE | **1.4247** | 1.6436 | **2.3575** | 2.6831 |
+| CRPS mean | **1.0557** | 1.1597 | **1.7355** | 9.0728 |
+| CRPS median | **0.6642** | 0.7629 | **1.0869** | 1.2298 |
+| coverage@90 | **0.860** | 0.826 | **0.859** | 0.837 |
+| width@90 | **5.74** | 8.96 | **9.42** | 15.08 |
+| energy | **2.4689** | 2.5712 | **4.1787** | 4.3424 |
+| variogram | **4.1e-7** | 4.25e-5 | **1.1e-6** | 2.95e-4 |
+
+The structured head wins every held-out mean proper score while using narrower intervals. The Gaussian's assessment common NLL is much worse than its selection score, so the selection-partition tie does not transfer.
+
+### Tails and range
+
+- At 256 draws all targets: structured M5 range 4.1397 vs actual 3.9815; M15 7.5834 vs 7.3073. The old "19.1/34.4" structured means were the maximum-over-draws statistic and are withdrawn.
+- At 4,096 draws (64 stratified windows): M5 4.014 vs 3.930; M15 7.449 vs 7.102.
+- At 16,384 draws (32 stratified windows): M5 4.055 vs 3.792; M15 7.363 vs 7.142.
+- Stratified M15 high-volatility ranges are ~9% too wide; M5 strata are ~4% too wide. Aggregate range is not oversized by 19/34 USD.
+- M5 p999/max are under-covered (sampled p999 26.4 vs actual 36.8 at 256); M15 p999 47.1 vs 57.1. The failure is under-covered rare extremes, not inflated ordinary ranges.
+- Exact-zero atom is overpredicted: M5 upper/lower 0.180/0.194 vs actual 0.144/0.151; M15 0.101/0.117 vs 0.081/0.085 at 256 draws.
+- Gaussian tails are pathological: M15 256-draw range mean 625.9, p99 318.9, maximum 130,206,517; M5 mean 13.67, p99 102.2, maximum 319,262. This is why Gaussian CRPS mean is not a usable risk summary even when its NLL is competitive.
+
+### Wick family and epsilon
+
+Positive-wick residual shape fitted on selection and evaluated on assessment: Gamma vs unit-mean Weibull is a tie. Gamma wins M5 lower, M15 upper and M15 lower by 0.0002–0.0034 nats; Weibull wins M5 upper by 0.0123. Residual means are 1.02–1.20. No trained Weibull head was substituted.
+
+Epsilon sensitivity is flat from 1e-8 to 1e-7 and degrades at 1e-5/1e-4 for both heads; the declared 1e-7 is not a knife-edge. Full table in `artifacts/reports/eps_seed17.json` and `eps_gauss.json`.
+
+### Optimization
+
+True clipped fraction is 30.1–34.4% of logged structured steps (clip 5.0), mean raw gradient 4.4–4.8, maximum 13.4–31.6. The Gaussian reference clips 78.3% of logged steps. Clip 5.0 was preserved for every final seed. M5/M15 shared-gradient cosine is near zero (0.01–0.04), so the two heads are not redundant, but this is a diagnostic rather than proof of optimal transfer.
+
+### Caveats
+
+No test-set claim; no free-running rollout; weekends absent and weekend-open prediction deferred; atom overprediction; rare extreme tails under-covered; M15 high-volatility width ~9% high; joint 90% coverage ~0.60; calibration not applied to the reported numbers; Gaussian reference is one seed. See `FINAL_REPORT.md` §9 for the complete list.

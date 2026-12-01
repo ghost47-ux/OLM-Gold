@@ -46,9 +46,9 @@ This file records choices that constrain what the current OLM can claim. Histori
 
 ## D6. No model selection on NLL alone
 
-**Decision:** select checkpoints by mean validation NLL: `0.5 * (NLL_M5 + NLL_M15)`. CRPS, coverage, widths and PIT are reported for diagnosis, not used for checkpoint choice.
+**Decision:** select checkpoints by mean validation **common-measure** NLL: `0.5 * (NLL_common_M5 + NLL_common_M15)`. CRPS, coverage, widths and PIT are reported for diagnosis, not used for checkpoint choice.
 
-**Why:** NLL is the proper likelihood objective and is stable under rare tail draws. The earlier combined sample-CRPS/coverage score was rejected after a single rare wick draw moved the score from 2.85 to 13.93 while NLL was still improving, selecting epoch 1 instead of the best-likelihood epoch. Selection now uses only the disjoint selection subset; calibration uses different subsets.
+**Why:** the common NLL is the proper likelihood objective in one declared measure and is stable under rare tail draws. It scores the signed body continuously and splits each wick into the exact `W <= 1e-7` event plus the conditional positive density, whose positive branch is the original unconditional positive density (no second `(1-event)` factor). The encoded NLL is kept as a diagnostic but is not comparable across heads. The earlier combined sample-CRPS/coverage score was rejected after a single rare wick draw moved the score from 2.85 to 13.93 while NLL was still improving, selecting epoch 1 instead of the best-likelihood epoch. Selection now uses only the disjoint selection subset; calibration uses different subsets.
 
 ## D7. Weekday-only primary training; no invented candles
 
@@ -92,12 +92,40 @@ This file records choices that constrain what the current OLM can claim. Histori
 
 The former `p(P) p(C1|P) p(C2|P,C1) p(C3|P,C1,C2)` decomposition and aggregation loss are **obsolete for current claims**. They remain in code/docs as a historical experiment. Its parent-to-child future conditioning and hierarchy losses are not used by the current multi-task model.
 
-## D14. Corrected evidence supersedes D8-D10
+## D14. Historical corrected evidence (superseded by D15)
 
-The values in D8-D10 are pre-Jacobian historical numbers. The corrected primary pair is seed 11: Gaussian selection mean NLL -28.771, structured -25.026; calibrated assessment Gaussian -30.811/-27.127, structured -25.102/-24.609 on M5/M15; sample price CRPS 1.037/2.166 vs 1.027/1.689; MAE 1.644/2.683 vs 1.425/2.360. Paired bootstrap intervals exclude zero for the NLL, CRPS, MAE and energy differences.
+**Historical — do not cite as final.** The values below predate the final common-measure fix and three-seed runs. The values in D8-D10 are pre-Jacobian historical numbers. The corrected primary pair is seed 11: Gaussian selection mean NLL -28.771, structured -25.026; calibrated assessment Gaussian -30.811/-27.127, structured -25.102/-24.609 on M5/M15; sample price CRPS 1.037/2.166 vs 1.027/1.689; MAE 1.644/2.683 vs 1.425/2.360. Paired bootstrap intervals exclude zero for the NLL, CRPS, MAE and energy differences.
 
 The Gaussian is the pre-registered NLL champion. The structured model is the safer generator: on seed 11 its sampled upper-wick maxima were 0.00635/0.01186 versus actual 0.00692/0.00613, while the Gaussian reached 2.331/9.472 and sampled high-low ranges up to 38,419/53,298,810 price units. No single unconditional winner is claimed.
 
 Corrected gradient policy: clip 5.0. Gaussian seed-11 raw norm mean/max 6.58/25.60; structured seed-11 (signed floor 1e-4) 4.41/9.03. The structured seed-7 run used floor 1e-6 and reached 96.13, so it is pre-fix replication/ablation evidence, not the optimization-fixed run. `signed_min_scale=1e-4` is a large reduction, not a complete cure.
 
 Corrected CPU throughput at batch 32: Gaussian 1,636 candles/s, structured 1,993 candles/s. The earlier 3,900-4,000 figure used a different measurement and is superseded.
+
+## D15. Final three-seed decision (2026-12-01)
+
+**D14's NLL and CRPS numbers are superseded and must not be cited as final.** D14 used the same corrected Jacobian direction but predates the removal of the extra positive-branch `(1-event)` factor, the final common-measure selection, the corrected stratified tail index, and the final three-seed runs. The historical numbers are retained only to show the path.
+
+**Final structured primary:** 4 signed components + 4 wick components, wick-mean ladder, 809,548 parameters. Seeds 17/7/11, 8 epochs / 1,320 steps each, clip 5.0, CRPS weight 0. Checkpoint selection is mean validation common NLL on `selection`.
+
+**Final held-out assessment (structured three-seed mean vs Gaussian reference):**
+
+| metric | structured M5 | Gaussian M5 | structured M15 | Gaussian M15 |
+|---|---:|---:|---:|---:|
+| common NLL | **-25.0832** | -24.4750 | **-24.6166** | -23.9398 |
+| MAE | **1.4247** | 1.6436 | **2.3575** | 2.6831 |
+| price CRPS mean | **1.0557** | 1.1597 | **1.7355** | 9.0728 |
+| coverage@90 | **0.860** | 0.826 | **0.859** | 0.837 |
+| width@90 | **5.74** | 8.96 | **9.42** | 15.08 |
+
+On the selection partition the two are tied (structured -25.0482 vs Gaussian -25.0337); the assessment partition reverses the ordering because the Gaussian degrades more out of sample. The structured head is the primary candidate on the held-out proper scores, but the selection tie is disclosed.
+
+**Range decision:** the old "19.1/34.4 structured range" numbers are withdrawn. They were the mean of per-context maxima over Monte Carlo draws. The corrected 256-draw generated-range means are 4.14/7.58 USD against actual 3.98/7.31. At 4,096 and 16,384 draws the ratios remain about 1.02-1.07. M5 strata are ~4% wide; M15 high-volatility is ~9% wide. Ordinary ranges are not oversized by tens of dollars. The remaining range defects are overpredicted exact-zero atoms and under-covered extreme p999/max events.
+
+**Tail decision:** do not use the Gaussian sampler for risk or range diagnostics. Its 256-draw M15 range mean is 625.9 with p99 318.9 and maximum 130,206,517. Its common NLL remains a useful density reference and is not dismissed, but its sampled tails are unusable.
+
+**Wick-family decision:** Gamma remains primary. The post-hoc positive-residual comparison against unit-mean Weibull is a tie (Gamma wins three sides by 0.0002-0.0034 nats; Weibull wins M5 upper by 0.0123), so there is no evidence strong enough to replace the declared family. A trained Weibull head was not run.
+
+**Calibration decision:** final reported scores are uncalibrated. Old calibration factors were fitted under old scoring and are historical. Any future calibration must be fitted on `calibration_fit` and assessed on `calibration_assess`.
+
+**Open issues:** atom overprediction, M15 high-volatility width, under-covered extreme tails, joint coverage ~0.60, one Gaussian seed, no free-running rollout, no weekend candles / weekend-open prediction, no test-set evidence. No profitability claim.

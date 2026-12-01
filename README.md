@@ -2,6 +2,22 @@
 
 OLM-Gold is a CPU-trainable, autoregressive probabilistic model for **XAU/USD OHLC candles**. The current research model is an independent multi-timeframe learner: one shared causal Transformer backbone and two separate prediction heads for M5 and M15. The heads share representations but have independent targets, teacher-forcing sequences, distributions and losses.
 
+> **2026-12-01 correction in force.** The price-space Jacobian and the common hurdle-measure positive-density normalisation were wrong in earlier revisions. The corrected definitions, the unchanged test partition, and the current three-seed results are in [`FINAL_REPORT.md`](FINAL_REPORT.md). Historical numbers in older notes that use the old encoded measure are not comparable.
+
+## Current result at a glance
+
+On the held-out `calibration_assess` partition (validation only; test sealed), the structured hurdle-Gamma head is the primary candidate. Three structured seeds vs one Gaussian reference, mean proper scores:
+
+| metric | structured M5 | Gaussian M5 | structured M15 | Gaussian M15 |
+|---|---:|---:|---:|---:|
+| common NLL | **-25.083** | -24.475 | **-24.617** | -23.940 |
+| MAE (USD) | **1.425** | 1.644 | **2.358** | 2.683 |
+| CRPS mean (USD) | **1.056** | 1.160 | **1.736** | 9.073 |
+| coverage@90 | **0.860** | 0.826 | **0.859** | 0.837 |
+| width@90 (USD) | **5.74** | 8.96 | **9.42** | 15.08 |
+
+The Gaussian is marginally better on the **selection** partition (where checkpoints were chosen): -25.034 vs structured -25.048. The ordering reverses on held-out assessment. The Gaussian sampler has catastrophic price tails (M15 256-draw mean range 625.9 USD, maximum 130 million USD); the structured 256-draw mean is 7.58 USD against actual 7.31. See `FINAL_REPORT.md` for the corrected range/tail diagnostics, atom overprediction, under-covered extreme tails, capacity screen and limitations. No profitability claim, no free-running rollout, no test-set tuning.
+
 > **Research software, not a trading system.** It does not place orders, size positions, or claim an economic edge. Probabilistic forecasts are research output, not investment advice. The bundled synthetic fixture is explicitly synthetic and must never be presented as market history.
 
 ## Current model contract

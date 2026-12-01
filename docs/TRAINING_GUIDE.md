@@ -84,11 +84,11 @@ Validation is split chronologically into disjoint target sets: selection (checkp
 - M5: 13,055 / 7,840 / 5,217 targets; 0 target overlap.
 - M15: 4,341 / 2,624 / 1,739 targets; 0 target overlap.
 
-Checkpoint selection uses mean validation NLL on selection only:
+Checkpoint selection uses mean validation **common-measure** NLL on selection only:
 
-    score = 0.5 * (NLL_M5 + NLL_M15)
+    score = 0.5 * (NLL_common_M5 + NLL_common_M15)
 
-The old sample-CRPS/coverage score was rejected because rare wick draws could select an early, worse-likelihood checkpoint. Sample CRPS remains a diagnostic; exact encoded CRPS is the primary probabilistic score.
+The common measure scores the signed body in one continuous measure and decomposes the wicks into the `W <= 1e-7` event plus the conditional positive density. The positive branch is the original unconditional positive density (it already integrates to `1 - P(event)`); do not apply another `(1-event)` factor. The old sample-CRPS/coverage score was rejected because rare wick draws could select an early, worse-likelihood checkpoint. Sample CRPS and price-space CRPS remain diagnostics; the encoded-coordinate NLL is not comparable across heads.
 
 Evaluate raw validation:
 
@@ -102,7 +102,9 @@ Per-coordinate covariance factors are fitted on calibration_fit only and assesse
 
     .\.venv\Scripts\python.exe scripts/calibrate.py --checkpoint artifacts/multitask_corrected/runs/<run>/checkpoints/best.pt --out artifacts/reports/calibration_<run>.json --eval-samples 256 --threads 4
 
-The utility chooses one factor per OHLC coordinate from a 16-value grid by coverage error, weighting 90% coverage first and 50% second, for three coordinate-descent rounds, and reports before/after NLL, CRPS, coverage and per-coordinate coverage. Seed-11 factors are Gaussian M5 [2.5, 1, 0.8, 0.8] / M15 [2.5, 1, 1, 1], structured M5 [1.35, 1, 0.9, 1] / M15 [1.35, 1, 1, 1]. Assessment NLL improves for both heads. Aggregate marginal coverage@90 is 0.919-0.948 and per-coordinate close coverage 0.899-0.961; joint coverage@90 is 0.766-0.844, not 0.90, and its ordering is not stable across seeds. The calibration-only file is written next to the full report as `calibration_only.json`; copy it to a run-specific name before starting another calibration because it is overwritten.
+The utility chooses one factor per OHLC coordinate from a 16-value grid by coverage error, weighting 90% coverage first and 50% second, for three coordinate-descent rounds, and reports before/after NLL, CRPS, coverage and per-coordinate coverage.
+
+**Historical status:** the old factors (Gaussian M5 [2.5, 1, 0.8, 0.8] / M15 [2.5, 1, 1, 1], structured M5 [1.35, 1, 0.9, 1] / M15 [1.35, 1, 1, 1]) were fitted under the old encoded/price scoring. They are not applied to the final `FINAL_REPORT.md` numbers, and their old aggregate coverage claims should not be presented as final. After the 2026-12-01 likelihood corrections, calibration must be refitted on `calibration_fit` before any calibrated claim. The final reported coverage/widths are uncalibrated.
 
 An affine variant that also scaled component locations about the mixture mean was tested and rejected: it degraded held-out NLL without improving coverage. Do not fit calibration on test and do not reuse assess to tune factors.
 
@@ -121,7 +123,7 @@ An affine variant that also scaled component locations about the mixture mean wa
         checkpoints/best.pt, last.pt, epoch_XX.pt
         evaluation_calibration_assess.json
 
-status.json is written atomically and may briefly be unavailable on Windows. Read batches.jsonl or validation.jsonl for progress. Learning curves are dependency-free SVG. The best checkpoint is selected by mean validation NLL, not by the final epoch automatically.
+status.json is written atomically and may briefly be unavailable on Windows. Read batches.jsonl or validation.jsonl for progress. Learning curves are dependency-free SVG. The best checkpoint is selected by mean validation **common** NLL, not by the final epoch automatically.
 
 ## 9. Tests
 
@@ -132,9 +134,9 @@ The multitask suite covers next-candle shift, absence of a parent key, weekday f
 
 ## 10. Current limitations
 
-- Aggregate marginal coverage is calibrated, but the joint region is not; close coverage is weak.
-- Sample CRPS is heavy-tailed; exact encoded CRPS is stable and primary.
-- Seed variance is real, especially M5. Two seeds are reported; this is not a large sweep.
+- Marginal 90% coverage is close to nominal for the final structured head (0.859-0.860), but the joint four-dimensional region is not calibrated (joint 90% coverage about 0.60); close coverage is weak.
+- Price-space CRPS is heavy-tailed for the Gaussian reference; its mean is not a stable risk summary. The structured head's CRPS mean is stable but still tail-sensitive.
+- Seed variance is real. Three final structured seeds and one Gaussian seed are reported; this is not a large sweep.
 - Component-weight collapse and occasionally high covariance condition numbers remain.
 - CPU training is practical at this scale but not for large-scale pretraining.
 - The model is research software, not a trading system; it does not place orders and no economic edge is claimed.
