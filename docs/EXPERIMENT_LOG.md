@@ -128,6 +128,16 @@ This changes the NLL scale and sign relative to the historical table; historical
 
 The Gaussian wins mean NLL by about 3.5 nats on both seeds; per task the seed-11 gaps are 5.71 (M5) and 2.52 (M15). The structured head wins selection MAE and price-space sample CRPS: seed 7 M5/M15 MAE 1.965/3.517 vs 2.172/3.863 for Gaussian, and CRPS 1.440/2.571 vs 1.499/2.667. This is a real trade-off, not a single-metric win. Seed 11 is the corrected primary pair; seed 7 structured used the old `signed_min_scale=1e-6` and is replication/ablation evidence for the optimization fix.
 
+### Three-model comparison (selection, no calibration)
+
+| Model | M5 NLL | M15 NLL | Mean NLL | M5 / M15 CRPS | M5 / M15 MAE |
+|---|---:|---:|---:|---:|---:|
+| Existing Gaussian, rescored with corrected likelihood | -28.075 | -25.576 | -26.825 | 1.701 / 2.902 | 2.189 / 3.950 |
+| Corrected Gaussian seed 7 | **-30.416** | **-27.025** | **-28.720** | 1.499 / 2.667 | 2.172 / 3.863 |
+| Structured seed 7 | -25.653 | -24.821 | -25.237 | **1.440 / 2.571** | **1.965 / 3.517** |
+
+The old checkpoint was trained under the pre-fix objective and clip 50, then rescored with the corrected likelihood on the identical selection targets. The correction improves Gaussian mean NLL by 1.90 and improves CRPS/MAE. The old Gaussian still beats structured on NLL; structured beats both on sample CRPS and MAE. Source: `artifacts/reports/old_gauss_rescored.json`.
+
 ### Calibrated assessment and paired comparison (seed 11)
 
 | Metric | Gaussian M5 | Structured M5 | Gaussian M15 | Structured M15 |

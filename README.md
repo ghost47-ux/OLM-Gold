@@ -156,6 +156,8 @@ These are development results, not a claim of market skill. The corrected primar
 | Structured, M5 / M15 | -25.409 / -24.643 | -25.653 / -24.821 |
 | Structured mean | -25.026 | -25.237 |
 
+The pre-correction Gaussian checkpoint, rescored on the identical selection targets with the corrected likelihood, has mean NLL **-26.825** and M5/M15 CRPS **1.701/2.902**, MAE **2.189/3.950**. The correction improves Gaussian mean NLL by **1.90** and improves CRPS/MAE. The old Gaussian still has lower NLL than structured, while structured has lower CRPS and MAE than both Gaussians. Full three-way table in `FINAL_REPORT.md`.
+
 On the disjoint calibrated `calibration_assess` blocks, seed 11:
 
 | Metric | Gaussian M5 | Structured M5 | Gaussian M15 | Structured M15 |

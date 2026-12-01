@@ -25,6 +25,18 @@ Frozen boundaries are unchanged: train ends `2026-03-18T01:45:00Z`, validation e
 
 Primary corrected pair: seed 11, fresh initialization, 8 epochs, 1,320 optimizer steps, context 32 M5 / 16 M15, batch 32/16, LR `1e-4`, 300 warmup steps, cosine decay to 5%, gradient clip **5.0**, evaluation 256 samples. The Gaussian has 747,896 parameters; the structured head has 809,548. The structured seed-11 best checkpoint is epoch 6 (990 steps); epochs 7-8 did not improve selection NLL after a run interruption and clean resume. Seed 7 is the replication pair.
 
+## Three-model comparison on identical selection observations
+
+The pre-correction Gaussian checkpoint was rescored with the corrected likelihood on the same 26,112 M5 + 8,704 M15 selection targets, 256 samples, no post-hoc calibration. This isolates what the correction changed; the old checkpoint was trained under the old objective and clip-50 protocol.
+
+| Model | M5 NLL | M15 NLL | Mean NLL | M5 / M15 CRPS | M5 / M15 MAE |
+|---|---:|---:|---:|---:|---:|
+| Existing Gaussian, rescored | -28.075 | -25.576 | -26.825 | 1.701 / 2.902 | 2.189 / 3.950 |
+| Corrected Gaussian, seed 7 | **-30.416** | **-27.025** | **-28.720** | 1.499 / 2.667 | 2.172 / 3.863 |
+| Structured, seed 7 | -25.653 | -24.821 | -25.237 | **1.440 / 2.571** | **1.965 / 3.517** |
+
+The correction improves the Gaussian mean NLL by **1.90 nats** and improves both CRPS and MAE. The old checkpoint still beats the structured model on NLL; the structured model beats both Gaussians on sample CRPS and MAE. This is the requested three-way comparison, and it shows that the likelihood correction did not merely rescore the old model: the corrected training also produced a materially better density.
+
 ## Selection NLL (selection partition, lower is better)
 
 | Model | Seed | Epoch | M5 NLL | M15 NLL | Mean |
