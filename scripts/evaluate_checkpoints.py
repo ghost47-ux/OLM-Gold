@@ -12,19 +12,34 @@ from olm.multitask.model import build_multitask_model
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--runs", nargs="+", required=True)
+    p.add_argument("--runs", nargs="+")
+    p.add_argument("--checkpoints", nargs="+")
+    p.add_argument("--labels", nargs="+")
     p.add_argument("--out", required=True)
     p.add_argument("--partition", default="calibration_assess")
     p.add_argument("--samples", type=int, default=32)
     p.add_argument("--threads", type=int, default=6)
     p.add_argument("--seed", type=int, default=7)
     a = p.parse_args()
+    if not a.runs and not a.checkpoints:
+        p.error("provide --runs or --checkpoints")
+    if a.labels is not None and (a.checkpoints is None or len(a.labels) != len(a.checkpoints)):
+        p.error("--labels requires one label per --checkpoints path")
     torch.set_num_threads(a.threads)
     base = MultiTaskConfig(out_root="artifacts/multitask_corrected", threads=a.threads)
     data = load_multitask_data(base)
+    ar1 = {task: fit_task_ar1(data, task) for task in ("m5", "m15")}
     report = {}
-    for run in a.runs:
-        ckpt = Path("artifacts/multitask_corrected/runs") / run / "checkpoints/best.pt"
+    if a.checkpoints:
+        items = [(label, Path(path)) for label, path in zip(
+            a.labels or [Path(path).stem for path in a.checkpoints], a.checkpoints
+        )]
+    else:
+        items = [
+            (run, Path("artifacts/multitask_corrected/runs") / run / "checkpoints/best.pt")
+            for run in a.runs
+        ]
+    for run, ckpt in items:
         payload = torch.load(ckpt, map_location="cpu", weights_only=False)
         cfg = config_from_checkpoint(payload, base)
         model = build_multitask_model(cfg, data.meta["temporal_dim"])
@@ -35,7 +50,7 @@ def main():
                                 batch_size=cfg.eval_batch_size, shuffle=False)
             result = evaluate_task(
                 model, loader, data.normalizer_for(task), task,
-                fit_task_ar1(data, task), samples=a.samples, device="cpu", seed=a.seed,
+                ar1[task], samples=a.samples, device="cpu", seed=a.seed,
             )
             keep = ("count", "nll", "nll_common", "nll_price_space", "mae", "mae_dominant",
                     "mae_persistence", "mae_ar1", "crps", "crps_median", "crps_mean",
