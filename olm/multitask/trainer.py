@@ -13,6 +13,7 @@ import torch
 from torch.utils.data import DataLoader, Sampler
 
 from olm.multitask.evaluation import evaluate_task, fit_task_ar1
+from olm.multitask.directional_loss import masked_directional_brier
 from olm.multitask.model import build_multitask_model
 from olm.multitask.scoring import encoded_candle_nll, masked_crps
 from olm.training.scheduler import build_scheduler
@@ -298,8 +299,20 @@ class MultiTaskTrainer:
                 )
                 crps5 = masked_crps(out5, batches["m5"]["target"], mask5) if self.config.crps_weight else None
                 crps15 = masked_crps(out15, batches["m15"]["target"], mask15) if self.config.crps_weight else None
-                loss5 = nll5 + (self.config.crps_weight * crps5 if crps5 is not None else 0.0)
-                loss15 = nll15 + (self.config.crps_weight * crps15 if crps15 is not None else 0.0)
+                # Optional directional Brier auxiliary (0 disables it exactly).
+                if self.config.direction_weight:
+                    dir5 = masked_directional_brier(
+                        out5, batches["m5"]["target"], mask5, self.data.normalizer_for("m5")
+                    )
+                    dir15 = masked_directional_brier(
+                        out15, batches["m15"]["target"], mask15, self.data.normalizer_for("m15")
+                    )
+                else:
+                    dir5 = dir15 = None
+                loss5 = nll5 + (self.config.crps_weight * crps5 if crps5 is not None else 0.0) \
+                    + (self.config.direction_weight * dir5 if dir5 is not None else 0.0)
+                loss15 = nll15 + (self.config.crps_weight * crps15 if crps15 is not None else 0.0) \
+                    + (self.config.direction_weight * dir15 if dir15 is not None else 0.0)
                 if not torch.isfinite(loss5) or not torch.isfinite(loss15):
                     raise RuntimeError(f"non-finite task loss at step {self.global_step}: {loss5.item()} {loss15.item()}")
                 total = self.config.lambda_m5 * loss5 + self.config.lambda_m15 * loss15

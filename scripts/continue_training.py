@@ -40,6 +40,7 @@ from olm.multitask.continuation import (
     validate_resume_schedule,
 )
 from olm.multitask.data import load_multitask_data
+from olm.multitask.directional_loss import masked_directional_brier
 from olm.multitask.scoring import encoded_candle_nll, masked_crps
 from olm.multitask.trainer import MultiTaskTrainer
 
@@ -258,6 +259,9 @@ def main() -> int:
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--min-delta", type=float, default=1e-4)
     parser.add_argument("--smoke-steps", type=int, default=0, help="debug only: stop after N steps")
+    parser.add_argument("--direction-lambda", type=float, default=0.0,
+                        help="weight of the directional Brier auxiliary; 0 reproduces "
+                             "the original objective exactly")
     parser.add_argument("--resume-continuation", action="store_true",
                         help="resume a saved continuation_schedule state: the checkpoint must "
                              "contain continuation_scheduler_state and rng_state, and the CLI "
@@ -311,6 +315,8 @@ def main() -> int:
         checkpoint_every_steps=1,
         patience=10_000,
     )
+    # Directional auxiliary weight (0 reproduces the original objective).
+    config.direction_weight = float(args.direction_lambda)
     data = load_multitask_data(config)
     integrity = validate_data_compatibility(data, payload)
     atomic_json(run_dir / "data_integrity.json", integrity)
@@ -382,7 +388,8 @@ def main() -> int:
         "validation_every_seconds": float(args.validation_every_seconds),
         "eval_samples": int(args.eval_samples),
         "min_delta": float(args.min_delta),
-        "objective": "0.5*M5 encoded_candle_nll + 0.5*M15 encoded_candle_nll; crps_weight=0",
+        "objective": ("0.5*M5 (encoded_candle_nll + %g*directional_brier) + 0.5*M15 (encoded_candle_nll + %g*directional_brier); crps_weight=0"
+                      % (float(args.direction_lambda), float(args.direction_lambda))),
         "optimizer": "AdamW, weight_decay=%.8g, grad_clip=%.8g" % (config.weight_decay, config.grad_clip),
         "batch_sizes": {"m5": config.batch_size, "m15": config.m15_batch_size},
         "steps_per_epoch": trainer.steps_per_epoch,
@@ -492,8 +499,16 @@ def main() -> int:
             nll15 = encoded_candle_nll(out15, m15["target"], mask15, data.normalizer_for("m15"))
             crps5 = masked_crps(out5, m5["target"], mask5) if config.crps_weight else None
             crps15 = masked_crps(out15, m15["target"], mask15) if config.crps_weight else None
-            loss5 = nll5 + (config.crps_weight * crps5 if crps5 is not None else 0.0)
-            loss15 = nll15 + (config.crps_weight * crps15 if crps15 is not None else 0.0)
+            # Optional directional Brier auxiliary (0 disables it exactly).
+            if config.direction_weight:
+                dir5 = masked_directional_brier(out5, m5["target"], mask5, data.normalizer_for("m5"))
+                dir15 = masked_directional_brier(out15, m15["target"], mask15, data.normalizer_for("m15"))
+            else:
+                dir5 = dir15 = None
+            loss5 = nll5 + (config.crps_weight * crps5 if crps5 is not None else 0.0) \
+                + (config.direction_weight * dir5 if dir5 is not None else 0.0)
+            loss15 = nll15 + (config.crps_weight * crps15 if crps15 is not None else 0.0) \
+                + (config.direction_weight * dir15 if dir15 is not None else 0.0)
             total = config.lambda_m5 * loss5 + config.lambda_m15 * loss15
             for label, value in (("loss_m5", loss5), ("loss_m15", loss15), ("loss_total", total)):
                 if not bool(torch.isfinite(value)):
@@ -536,6 +551,8 @@ def main() -> int:
                 "lr": float(lr),
                 "nll_m5": float(nll5.detach().cpu().item()),
                 "nll_m15": float(nll15.detach().cpu().item()),
+                "dir_m5": (float(dir5.detach().cpu().item()) if dir5 is not None else None),
+                "dir_m15": (float(dir15.detach().cpu().item()) if dir15 is not None else None),
                 "loss_m5": float(loss5.detach().cpu().item()),
                 "loss_m15": float(loss15.detach().cpu().item()),
                 "loss_total": float(total.detach().cpu().item()),

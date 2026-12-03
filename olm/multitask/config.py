@@ -50,6 +50,11 @@ class MultiTaskConfig:
     # Auxiliary proper score.  NLL remains the dominant density objective;
     # CRPS=0.1 nudges interval shape without overwhelming the likelihood.
     crps_weight: float = 0.10
+    # Directional three-class Brier auxiliary (olm/multitask/directional_loss.py).
+    # 0.0 disables it: the objective is then identical to the original
+    # corrected joint OHLC NLL. Chosen from measured gradient norms so the
+    # auxiliary contributes ~5-10% of the signed distribution's signal.
+    direction_weight: float = 0.0
     lambda_m5: float = 0.5
     lambda_m15: float = 0.5
     seed: int = 7
