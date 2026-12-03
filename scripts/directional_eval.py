@@ -32,6 +32,7 @@ from torch.utils.data import DataLoader
 from olm.config import Config
 from olm.data.calendar import TemporalFeatures
 from olm.data.encoding import decode_model
+from olm.evaluation.class_baselines import majority_class, majority_class_accuracy
 from olm.models.structured_head import StructuredMixtureOutput
 from olm.multitask.config import MultiTaskConfig, config_from_checkpoint
 from olm.multitask.data import load_multitask_data
@@ -200,6 +201,11 @@ def run_teacher(model, data, out_dir: Path, seed: int) -> dict:
         train_labels = actual_direction_labels(own.prices[train_mask], own.prev_close[train_mask])
         majority_body = int(np.bincount(train_labels["body"] + 1, minlength=3).argmax()) - 1
         majority_cc = int(np.bincount(train_labels["cc"] + 1, minlength=3).argmax()) - 1
+        # Distribution-level no-skill reference: the majority class of the
+        # ACTUAL evaluation labels. This is the honest ceiling for a
+        # class-frequency argument (audit 2026-12: the train majority was
+        # 'flat', but flat is under-represented on the selection partition,
+        # so the causal constant baseline understates the no-skill level).
 
         # AR(1) fitted on the training partition only; the forecast for target
         # t uses the actual observed value at t-1 (all an AR(1) may know).
