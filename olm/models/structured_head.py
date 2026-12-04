@@ -39,8 +39,19 @@ _EPS = 1e-12
 
 
 def _to_model_wicks(value: torch.Tensor) -> torch.Tensor:
-    """Map positive wicks to the unconstrained a_u,a_d model coordinates."""
-    return torch.log(torch.expm1(value.clamp_min(0.0) + EPS_WICK).clamp_min(_EPS))
+    """Map positive wicks to the unconstrained a_u,a_d model coordinates.
+
+    The upper clamp is a generation-time numerical guard, added after the
+    2026-12-04 free-run root-cause analysis: a degenerate Gamma rate (which
+    occurred on the 90-minute continuation checkpoint when fed out-of-support
+    generated context) produced an astronomical raw wick whose ``expm1``
+    overflowed to ``inf`` and then NaN-poisoned the autoregressive rollout.
+    The cap corresponds to a model wick coordinate of ~3.0 versus a data
+    maximum of ~1.8/2.1, so it never bites on realistic draws; it only bounds
+    the pathological tail. The likelihood path does not use this mapping.
+    """
+    raw_max = math.log1p(math.exp(3.0))
+    return torch.log(torch.expm1(value.clamp(0.0, raw_max) + EPS_WICK).clamp_min(_EPS))
 
 
 def _gamma_log_prob(value: torch.Tensor, shape: torch.Tensor, rate: torch.Tensor) -> torch.Tensor:

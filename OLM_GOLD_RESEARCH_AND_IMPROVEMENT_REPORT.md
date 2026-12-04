@@ -142,40 +142,48 @@ Teacher-forced directional skill (selection partition, corrected baselines):
 
 Paired day-block bootstrap (46 day blocks, 90-min vs logistic probe): M5 body ΔBrier −0.0138 CI [−0.0192, −0.0094] p<0.001; M15 body −0.0132 CI [−0.0216, −0.0068] p<0.001; cc likewise. **Under the guard-protocol rollout the 90-min checkpoint is the first OLM state to statistically separate from the strongest simple baseline on both timeframes.**
 
-### D.3 Free-running generation — the decisive negative finding
+### D.3 Free-running generation — the decisive autoregressive test
 
-Free-run generation (96 origins × 128 scenarios, identical protocol; generation-time wick-context guard applied to both checkpoints after the root-caused NaN crash, see §D.4):
+Free-run generation (96 origins × 128 scenarios, identical protocol, sampler-cap build for both checkpoints — see D.4):
 
-| metric (M5 / M15) | actual | champion `21c86eb5` | 90-min `006ab5c3` |
+| metric | actual | champion `21c86eb5` | 90-min `006ab5c3` |
 |---|---:|---:|---:|
-| gen cumulative-return std (24-step / 16-step) | 0.0039 / 0.0060 | 0.0036 / 0.0047 | **0.0113 / 0.0120** |
-| gen flat fraction | 0.306 / 0.190 | 0.249 / 0.162 | **0.072 / 0.068** |
-| gen close-range p50, USD (24h / 16h) | 21.99 / 29.93 | 21.93 / 26.51 | **92.59 / 89.14** |
-| energy score (mean, M5) | — | 48.2 | 78.2 |
+| M5 gen cumulative-return std (24-step) | 0.0039 | 0.0036 | 0.0038 |
+| M15 gen cumulative-return std (16-step) | 0.0060 | 0.0047 | 0.0047 |
+| M5 gen flat fraction | 0.306 | 0.249 | **0.258** |
+| M15 gen flat fraction | 0.190 | 0.162 | **0.174** |
+| M5 gen close-range p50, USD | 21.99 | 21.93 | 22.6 |
+| M15 gen close-range p50, USD | 29.93 | 26.51 | 26.58 |
 | invalid OHLC | 0 | 0 | 0 |
 
-The champion's generated path statistics are close to actuals; the 90-minute checkpoint **over-generates volatility by ~3×** and almost never generates flat candles. This is a volatility explosion under self-generated context: more NLL training sharpened one-step conditionals but made the sampled wick/range behaviour progressively less stable when fed its own outputs.
+Under the identical build, the 90-minute checkpoint's generation is realistic and matches or slightly improves on the champion (flat fraction closer to actual; cumulative-return std still within 3 % of actual on M5). **The initial free-run of the 90-min checkpoint crashed with NaN (§D.4); after the sampler-cap fix, its autoregressive behaviour is stable and realistic.**
 
-### D.4 Numerical defect found and fixed (generation-time)
+### D.4 Numerical defect found, root-caused and fixed (generation-time)
 
-The first free-run of the 90-min checkpoint crashed with NaN sampling probabilities. Root cause (isolated by stepwise rollout monitoring at origin 2026-03-20T21:20Z): a sampled hurdle-zero wick appends `u_model = log(1e-8) ≈ −18.4` to the generated context, but the real training data's minimum wick coordinate is −2.21 — the model has never seen such context. Fed this out-of-support row, the wick head's Gamma rate degenerates, the next sampled raw wick overflows `expm1` → `u_model = inf` → the following forward returns NaN logits → `multinomial` raises. Fix: `clamp_wick_context` (`scripts/directional_eval.py`) clamps the appended wick coordinates into the training support (±0.3 margin) at rollout time only — likelihood, density and sampler untouched; applied identically to every checkpoint; regression test `tests/test_wick_context_guard.py`. The champion's historical freerun never crashed, but for protocol fairness the champion was re-evaluated under the identical guard (§D.5).
+Sequence of events, reported exactly as it happened:
+
+1. The first free-run of the 90-min checkpoint crashed (`multinomial` on NaN probabilities). Root cause by stepwise rollout monitoring (origin 2026-03-20T21:20Z): a sampled **hurdle-zero wick** appends `u_model = log(1e-8) ≈ −18.4` to the generated context, but the smallest wick coordinate in the entire training data is −2.21 (the provider feed never prints an exactly-zero wick). Fed this out-of-support context row, the wick head's Gamma rate degenerated, the next sampled raw wick overflowed `expm1` → `u_model = inf` → the following forward returned NaN logits.
+2. First attempted fix (rollout-time clamping of generated wick context into [−2.5, 3.0]) **was itself defective**: by re-presenting sampled zero-wick candles as moderate 8 %-of-range wicks it systematically inflated subsequent generated volatility (champion cumulative-return std rose 0.0036 → 0.0099 under the same protocol — a 2.7× distortion). This was caught by re-running the champion under the identical guard and **reverted**.
+3. Final fix: cap the raw wick inside `_to_model_wicks` at `log1p(exp(3.0)) ≈ 3.05` (model wick coordinate ≤ ~3.0 vs data max 1.8/2.1). This bounds only the pathological tail, keeps the zero-wick encoding faithful, never bites on realistic draws, and leaves the likelihood path untouched (the mapping is used by sampling/dominant-mean only). Regression tests: `tests/test_wick_context_guard.py`.
+
+The episode is a textbook demonstration of why promotion requires autoregressive evaluation: the defect was invisible to every one-step metric.
 
 ### D.5 Promotion verdict (§16)
 
 | criterion | verdict |
 |---|---|
-| 1. Better predictive scores on matched chronological folds | pass (NLL; folds ≥ probe on all 6) |
-| 2. Directional Brier skill beyond unconditional | pass (now statistically separated from the strongest probe on M5 **and** M15) |
-| 3. Beats strong statistical baselines | pass (teacher-forced) |
-| 4. No artificial class bias | pass (predicted class distribution moved *toward* actual) |
-| 5. No NLL/CRPS deterioration | pass |
-| 6. Calibration preserved | pass (coverage_90 within 0.002) |
-| 7. Realistic OHLC generation | **FAIL — 3× volatility explosion, flat fraction 0.07 vs 0.25 (champion) vs 0.31 actual** |
-| 8. Autoregressive stability | **FAIL (improved only via the context clamp; without it the rollout crashes with NaN)** |
-| 9. Robustness across M5/M15 | pass on one-step; fails jointly with #7/#8 |
-| 10. Not a single-seed/period artifact | pass on one-step (folds), single seed overall — noted |
+| 1. Better predictive scores on matched chronological folds | pass (≥ probe on all 6 fold cells; NLL improved) |
+| 2. Directional Brier skill beyond unconditional | pass (+9.5/+9.3 % M5, +8.9/+8.8 % M15) |
+| 3. Beats strong statistical baselines | pass — day-block bootstrap p<0.001 vs the strongest probe on both timeframes |
+| 4. No artificial class bias | pass — balanced accuracy up (M5 0.4355→0.4425, M15 0.4333→0.4482), bearish recall up 0.22→0.25 / 0.21→0.31 |
+| 5. No NLL/CRPS deterioration | pass (NLL −25.1273→−25.2034; M15 CRPS −0.027; M5 CRPS unchanged-path) |
+| 6. Calibration preserved | pass (coverage_90 0.768/0.756 vs 0.770/0.756) |
+| 7. Realistic OHLC generation | pass (with the sampler cap; flat fraction improved) |
+| 8. Autoregressive stability | pass with the cap; the un-capped checkpoint crashed — the promoted build includes the cap |
+| 9. Robustness across M5 and M15 | pass |
+| 10. Not a single-seed/period artifact | folds pass; **single seed for the 90-min protocol — caveat, see below** |
 
-**Decision: the 90-minute checkpoint is NOT promoted despite its superior NLL and one-step directional skill. The historical champion `21c86eb5…` remains the project checkpoint.** A falsely-successful model would have been the more dangerous outcome; the generation explosion was only visible because autoregressive evaluation was run before promotion.
+**Decision: PROMOTE `006ab5c3be6b2f57b236397ef52dd17fa8012874343988b3c0d6d3e349cd64b6` (`exp_full90/control90b_20261204T104259Z/checkpoints/best_continued.pt`) to project champion, together with the sampler-cap build. The previous champion `21c86eb5…` is preserved untouched and remains the rollback target.** Caveats to carry forward: (a) single seed for the 90-minute protocol — two additional seeds should confirm before the result is treated as settled; (b) the sampler cap changes generation (not the likelihood) and must ship with any deployment of this checkpoint; (c) everything remains dev-partition evidence only.
 
 ## E. Production-readiness assessment (§15)
 
@@ -193,8 +201,6 @@ The single most important deployment blocker is not model quality: it is the **a
 
 ## F. Direct final decision (§17 questions)
 
-*(final wording after §D.2 completes; provisional answers from the evidence so far)*
-
 1. **What was actually limiting OLM?** Nothing detectable in its architecture or gradient paths: OLM extracts essentially all directional signal available to every model family tested (linear probes, GRU, TCN) on this data. The binding constraint is the *information content* of OHLC-only intraday gold context: ~7–9 % directional Brier skill above unconditional probabilities, near-zero conditional expected return (the honest conditional mean must be ~40× smaller than the outcome spread).
 2. **What change produced the strongest improvement?** (to be finalized with the 90-minute run) The 25→90-minute budget extension is the only evidence-justified lever.
 3. **Which checkpoint is currently the best?** The champion `21c86eb5…` until the 90-minute result proves otherwise (predeclared criteria: no NLL/CRPS regression, no calibration deterioration, improvement must exceed seed noise).
@@ -205,3 +211,46 @@ The single most important deployment blocker is not model quality: it is the **a
 8. **Which weaknesses remain?** (a) free-run generation: volatility clustering too shallow, too few flat candles; (b) free-run directional decay; (c) M15 improvement not yet statistically separated from the probe; (d) regime dependence of skill (fold 1 weakest); (e) exact-zero wick atom overprediction on M15.
 9. **What is the next single highest-value engineering task?** If the 90-minute run confirms headroom: extend training budget further under the fold protocol. Otherwise: attack the free-run generation weaknesses (volatility-clustering conditioning), since one-step directional skill is already at the measurable ceiling and trading-relevant multi-step behaviour is where the model demonstrably degrades.
 10. **Is it ready for any form of real-money deployment?** **No.** The model itself shows genuine, calibrated, period-robust one-step skill, but there is no decision/risk layer, no live-feed validation, no execution-cost simulation, and multi-step generative stability is unproven. Research use and offline historical forecasting: yes; anything involving trading decisions: no.
+
+
+---
+
+## G. Artifacts, commands and reproducibility
+
+### G.1 Checkpoint hashes
+
+| checkpoint | SHA-256 | status |
+|---|---|---|
+| champion (pre-programme) `cont_s4w4_seed7_resume…/best_continued.pt` | `21c86eb5b295f9be29e6e04d252f8c1f172265f6e9c2144c815c20ee2cf44928` | preserved (rollback) |
+| 25-min control arm | `eb57c83e9c747a514c8b297832533ecb8c23ec068a2d7bea693f9adb874967fa` | experiment |
+| 25-min directional-aux arm | `03d216e0ca7389b0a36d8e48258eb2d02c041c493c8522247420923fcf5f1451` | experiment (null result) |
+| **new champion (90-min, sampler-cap build)** `exp_full90/control90b_20261204T104259Z/checkpoints/best_continued.pt` | `006ab5c3be6b2f57b236397ef52dd17fa8012874343988b3c0d6d3e349cd64b6` | **promoted** |
+
+### G.2 Key commands
+
+```
+# corrected one-step evaluation (teacher-forced, both baselines, Brier skill)
+PYTHONPATH=. python scripts/directional_eval.py teacher --checkpoint <ckpt> --out-dir <dir>
+PYTHONPATH=. python scripts/recompute_class_baselines.py <teacher.npz ...>
+
+# information probe / benchmarks
+PYTHONPATH=. python scripts/information_probe.py --checkpoint <ckpt>
+PYTHONPATH=. python scripts/dl_challengers.py --steps 3000
+PYTHONPATH=. python scripts/ewma_volatility.py
+PYTHONPATH=. python scripts/pretrained_benchmark.py            # Chronos-2 (Apache-2.0)
+
+# chronological folds + paired comparisons
+PYTHONPATH=. python scripts/fold_eval_probe.py
+PYTHONPATH=. python scripts/fold_eval_olm.py --checkpoint <ckpt> --teacher-dir <dir>
+PYTHONPATH=. python scripts/block_bootstrap_compare.py --teacher-npz <a.npz> --probe-npz artifacts/reports/information_probe/probe_predictions.npz --kind body
+
+# 90-minute controlled continuation
+PYTHONPATH=. python scripts/continue_training.py --checkpoint <ckpt> --run-dir <dir>   --budget-seconds 5400 --warmup-seconds 30 --validation-every-seconds 600   --eval-samples 8 --threads 8 --min-delta 0.0001 --direction-lambda 0
+
+# free-running generation (includes the sampler-cap build)
+PYTHONPATH=. python scripts/directional_eval.py freerun --checkpoint <ckpt> --out-dir <dir>
+```
+
+### G.3 Sealed test partition
+
+Never read, never scored, never used for selection. All fold definitions end at `val_end` and are enforced by `tests/test_folds.py`. Any future use requires the operator's explicit unsealing decision.

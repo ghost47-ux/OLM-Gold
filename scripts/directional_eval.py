@@ -385,46 +385,11 @@ def build_scenario_batch(own, h1_arr, h4_arr, h1_index, h4_index, t0: int,
     return batch
 
 
-WICK_CONTEXT_LIMITS = (-2.5, 3.0)
-
-
-def clamp_wick_context(normalized: torch.Tensor, mean_t: torch.Tensor, std_t: torch.Tensor,
-                       limits: tuple[float, float] = WICK_CONTEXT_LIMITS) -> torch.Tensor:
-    """Clamp appended generated-context wick coordinates into training support.
-
-    See the comment block in ``run_freerun`` for the full rationale. Only the
-    generated-context features are clamped (rollout time); the likelihood and
-    the sampler are untouched.
-    """
-    lo, hi = limits
-    wick_lo = (torch.tensor([lo, lo], dtype=normalized.dtype) - mean_t[2:4]) / std_t[2:4]
-    wick_hi = (torch.tensor([hi, hi], dtype=normalized.dtype) - mean_t[2:4]) / std_t[2:4]
-    out = normalized.clone()
-    out[:, :, 2:4] = out[:, :, 2:4].clamp(min=wick_lo, max=wick_hi)
-    return out
-
-
 def run_freerun(model, data, out_dir: Path, scenarios: int, n_origins: int, seed: int) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
     np.random.seed(seed)
     temporal = TemporalFeatures(Config().temporal)
-    # Generation-time support guard for the generated CONTEXT.
-    #
-    # A sampled hurdle-zero wick encodes to u_model = log(EPS_WICK) ~ -18.4,
-    # but the smallest wick coordinate anywhere in the real 5-minute/15-minute
-    # training data is ~ -2.2 (the provider feed never prints an exactly-zero
-    # wick). Appending the raw sampled value therefore feeds the model context
-    # that is 16 units outside its training support, which can drive the wick
-    # head's Gamma rate to a degenerate value and produce inf -> NaN
-    # (observed and root-caused on the 90-minute continuation checkpoint at
-    # origin 2026-03-20T21:20Z). The guard clamps the WICK coordinates of
-    # generated context rows back into the support the model was trained on,
-    # with a 0.3 margin. It is applied at rollout time only: the likelihood,
-    # the density and the sampler itself are untouched, and the decoded candle
-    # in price space keeps its sampled value. The guard is applied identically
-    # to every checkpoint evaluated with this script.
-    wick_lo, wick_hi = WICK_CONTEXT_LIMITS
     if temporal.dim != data.meta["temporal_dim"]:
         raise RuntimeError(
             f"temporal feature dim mismatch: rebuilt {temporal.dim} vs data {data.meta['temporal_dim']}"
@@ -489,7 +454,6 @@ def run_freerun(model, data, out_dir: Path, scenarios: int, n_origins: int, seed
                     per_origin["gen_probs_cc_up"][oi, :, h - 1] = probs.p_cc_up.cpu().numpy()
                     per_origin["gen_probs_cc_down"][oi, :, h - 1] = probs.p_cc_down.cpu().numpy()
                     normalized = ((samples.cpu() - mean_t) / std_t).unsqueeze(1)
-                    normalized = clamp_wick_context(normalized, mean_t, std_t)
                     ts_h = (np.datetime64(own.ts[t0].astype("datetime64[ns]"), "ns")
                             + h * step_ns.astype("timedelta64[ns]"))
                     feats = temporal.compute_one(ts_h)
