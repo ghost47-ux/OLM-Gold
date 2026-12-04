@@ -112,4 +112,47 @@ Three consecutive validation slices of the selection region, 60-minute embargo, 
 
 **OLM ≥ the best simple probe on every fold, both timeframes** — the skill is not a single-period artifact. Skill varies by period (6–10 % M5, 4–9 % M15): regime dependence is real and expected.
 
-*(Sections D–F follow after the controlled 90-minute training experiment completes.)*
+## D. Controlled training experiment (§11)
+
+### D.1 Selection of the improvement
+
+The diagnostics produced a clear decision chain:
+
+1. The signal ceiling for this information class is ≈ 7–9 % directional Brier skill (§C.1/C.2); OLM already sits at or above it (significantly on M5, inconclusively on M15, per §C.5).
+2. Compact sequence architectures (GRU/TCN) do not exceed OLM (§C.2) — architecture replacement unjustified.
+3. What the diagnostics *do* show is headroom in **training budget**: the 25-minute continuation of the champion improved the selection score from −25.1273 to −25.1917 with the score still falling at the final milestone, and both 25-minute arms improved NLL.
+
+Per §10's selection rule ("choose the strongest candidate based on evidence", "do not enlarge the architecture merely because the current model is small"), the selected controlled experiment is the **90-minute full-protocol continuation of the champion under the unchanged structured NLL objective** — the champion's own path with 4× budget, teacher forcing only, authorized training partition only. `direction_weight = 0.0` per §4. Run dir: `artifacts/multitask_continuation/runs/exp_full90/control90_20261203T160149Z` (starting checkpoint copy + manifest inside).
+
+### D.2 Results
+
+*(populated after the run completes — see §D.2 in the committed report history; the validation trajectory is logged in the run's `validation.jsonl`)*
+
+## E. Production-readiness assessment (§15)
+
+Stage-by-stage, evidence-based:
+
+| stage | status | evidence / gaps |
+|---|---|---|
+| Research use | **READY** | Deterministic training/eval pipeline, 130 passing tests, manifests and hashes for every checkpoint, chronological folds, leakage guards. |
+| Offline forecasting of historical periods | **READY (with calibration caveats)** | Valid OHLC decoding, calibrated intervals on dev partitions; normalizers frozen from train only. |
+| Shadow-mode live forecasting | **NOT READY** | No live feed ingestion path; feed-consistency study (broker vs provider candle timestamps, session boundaries, weekend handling) not yet performed; forecast output contract not yet implemented as an API. |
+| Paper trading | **NOT READY** | Depends on shadow mode; plus an independent, frozen decision/risk layer does not exist yet. OLM is a forecasting engine, not a trading system. |
+| Controlled real-money testing | **NOT READY** | Everything above, plus execution-cost simulation on tick/bid-ask data, position sizing, drawdown controls. No backtest of a strategy has even been attempted, deliberately. |
+
+The single most important deployment blocker is not model quality: it is the **absence of the decision/risk layer and the feed-consistency validation**. A better model does not change that.
+
+## F. Direct final decision (§17 questions)
+
+*(final wording after §D.2 completes; provisional answers from the evidence so far)*
+
+1. **What was actually limiting OLM?** Nothing detectable in its architecture or gradient paths: OLM extracts essentially all directional signal available to every model family tested (linear probes, GRU, TCN) on this data. The binding constraint is the *information content* of OHLC-only intraday gold context: ~7–9 % directional Brier skill above unconditional probabilities, near-zero conditional expected return (the honest conditional mean must be ~40× smaller than the outcome spread).
+2. **What change produced the strongest improvement?** (to be finalized with the 90-minute run) The 25→90-minute budget extension is the only evidence-justified lever.
+3. **Which checkpoint is currently the best?** The champion `21c86eb5…` until the 90-minute result proves otherwise (predeclared criteria: no NLL/CRPS regression, no calibration deterioration, improvement must exceed seed noise).
+4. **Does the model genuinely use historical candle context to predict direction?** Yes — measured: +8 pp accuracy over the honest no-skill baseline, +7–9 % Brier skill, statistically significant on M5 (day-block bootstrap p<0.001), directionally consistent across all 3 chronological folds, and above every baseline including a 120M-parameter foundation model used zero-shot.
+5. **Does it predict movement magnitude?** Conditional expected movement is near zero — correctly so (ridge probe confirms an honest regressor shrinks the same way). Magnitude *distributions* (interval coverage/width) are calibrated; magnitude *point forecasts* cannot beat persistence informationally.
+6. **Can it maintain directional information in autoregressive generation?** Partially: free-run directional information decays to the no-feature level by h≈4–6 M5 / 8–12 M15 candles (unchanged; see DIRECTIONAL_REPORT.md). This is the main generative weakness alongside volatility-clustering depth (0.25 vs 0.40 actual |r| autocorrelation).
+7. **Which baselines does it outperform?** No-skill class frequencies, persistence, AR(1), the logistic probe (significantly on M5), GRU/TCN challengers, Chronos-2 zero-shot. It does not beat "the achievable ceiling" because it effectively *is* the ceiling for this feature class.
+8. **Which weaknesses remain?** (a) free-run generation: volatility clustering too shallow, too few flat candles; (b) free-run directional decay; (c) M15 improvement not yet statistically separated from the probe; (d) regime dependence of skill (fold 1 weakest); (e) exact-zero wick atom overprediction on M15.
+9. **What is the next single highest-value engineering task?** If the 90-minute run confirms headroom: extend training budget further under the fold protocol. Otherwise: attack the free-run generation weaknesses (volatility-clustering conditioning), since one-step directional skill is already at the measurable ceiling and trading-relevant multi-step behaviour is where the model demonstrably degrades.
+10. **Is it ready for any form of real-money deployment?** **No.** The model itself shows genuine, calibrated, period-robust one-step skill, but there is no decision/risk layer, no live-feed validation, no execution-cost simulation, and multi-step generative stability is unproven. Research use and offline historical forecasting: yes; anything involving trading decisions: no.

@@ -201,6 +201,7 @@ def main() -> int:
                                     patience=1)
     data = load_multitask_data(config)
     results = {}
+    valid_rows_cache = {}
     for task, tf, npz_name in (("m5", "5min", "teacher_m5.npz"), ("m15", "15min", "teacher_m15.npz")):
         started = time.perf_counter()
         own = data.arrays[tf]
@@ -214,6 +215,7 @@ def main() -> int:
         train_mask = own.ts < train_end
         elig = eligible_rows(own.ts, own.prices)
         valid_rows = elig[train_mask[elig] & ~np.isnan(x_all[elig]).any(axis=1)]
+        valid_rows_cache[task] = valid_rows
         cc, g, b = meta["cc"], meta["g"], meta["b"]
 
         results[task] = {}
@@ -286,7 +288,29 @@ def main() -> int:
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(results, indent=2), encoding="utf-8")
-    print("wrote", out)
+    # persist row-aligned predictions for paired bootstrap comparisons
+    npz_path = out.parent / "probe_predictions.npz"
+    arrays = {}
+    for task, tf, npz_name in (("m5", "5min", "teacher_m5.npz"), ("m15", "15min", "teacher_m15.npz")):
+        own = data.arrays[tf]
+        npz = np.load(Path(args.teacher_dir) / npz_name)
+        sel_idx = npz["candle_index"][npz["in_selection"].astype(bool)]
+        x_all, meta = build_features(own.prices, own.prev_close)
+        cc, b = meta["cc"], meta["b"]
+        y_body = labels_from(b[sel_idx]) + 1
+        model, mean, std = fit_logistic(x_all[valid_rows_cache[task]], (labels_from(b[valid_rows_cache[task]]) + 1), seed=args.seed)
+        pb = predict_logistic(model, mean, std, x_all[sel_idx])
+        y_cc = labels_from(cc[sel_idx]) + 1
+        model, mean, std = fit_logistic(x_all[valid_rows_cache[task]], (labels_from(cc[valid_rows_cache[task]]) + 1), seed=args.seed)
+        pc = predict_logistic(model, mean, std, x_all[sel_idx])
+        arrays[f"{task}/target_idx"] = sel_idx
+        arrays[f"{task}/target_ts"] = own.ts[sel_idx]
+        arrays[f"{task}/probs_body"] = pb
+        arrays[f"{task}/probs_cc"] = pc
+        arrays[f"{task}/actual_body"] = labels_from(b[sel_idx])
+        arrays[f"{task}/actual_cc"] = labels_from(cc[sel_idx])
+    np.savez_compressed(npz_path, **arrays)
+    print("wrote", out, "and", npz_path)
     return 0
 
 
