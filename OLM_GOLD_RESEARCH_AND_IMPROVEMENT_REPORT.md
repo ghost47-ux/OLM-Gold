@@ -124,9 +124,58 @@ The diagnostics produced a clear decision chain:
 
 Per §10's selection rule ("choose the strongest candidate based on evidence", "do not enlarge the architecture merely because the current model is small"), the selected controlled experiment is the **90-minute full-protocol continuation of the champion under the unchanged structured NLL objective** — the champion's own path with 4× budget, teacher forcing only, authorized training partition only. `direction_weight = 0.0` per §4. Run dir: `artifacts/multitask_continuation/runs/exp_full90/control90_20261203T160149Z` (starting checkpoint copy + manifest inside).
 
-### D.2 Results
+### D.2 Results — 90-minute NLL continuation (`control90b_20261204T104259Z`)
 
-*(populated after the run completes — see §D.2 in the committed report history; the validation trajectory is logged in the run's `validation.jsonl`)*
+Trajectory (selection NLL): baseline −25.1273 → 600 s −25.1742 → 1200 s −25.1907 → 1800 s −25.1898 → 2400 s −25.1907 → 3000 s −25.2032 → 3600 s −25.2033 → 4200 s −25.1996 → 4800 s −25.2064 → final −25.2034 (best-checkpoint selection kept −25.2064). **NLL keeps improving well past the 25-minute budget** (−25.1917 → −25.2064), but with clearly diminishing returns after ~30 minutes.
+
+Per-task (final vs baseline): M5 NLL −25.5475 (−0.046), MAE 1.9510 (−0.006), M15 NLL −24.8594 (−0.106), CRPS 2.7611 (−0.027), coverage_90 M5 0.768 / M15 0.756 — **NLL, CRPS, MAE and coverage all improve or hold**.
+
+Teacher-forced directional skill (selection partition, corrected baselines):
+
+| | champion `21c86eb5` | 90-min `006ab5c3` |
+|---|---:|---:|
+| M5 body acc / Brier skill | 0.4405 / +8.8 % | **0.4450 / +9.5 %** |
+| M5 cc acc / Brier skill | 0.4434 / +8.5 % | **0.4475 / +9.3 %** |
+| M15 body acc / Brier skill | 0.4644 / +7.2 % | **0.4741 / +8.9 %** |
+| M15 cc acc / Brier skill | 0.4725 / +7.2 % | **0.4773 / +8.8 %** |
+| fold skill advantage vs probe | ≥ on all 6 folds (2 significant) | ≥ on all 6 folds (all 4 paired comparisons significant) |
+
+Paired day-block bootstrap (46 day blocks, 90-min vs logistic probe): M5 body ΔBrier −0.0138 CI [−0.0192, −0.0094] p<0.001; M15 body −0.0132 CI [−0.0216, −0.0068] p<0.001; cc likewise. **Under the guard-protocol rollout the 90-min checkpoint is the first OLM state to statistically separate from the strongest simple baseline on both timeframes.**
+
+### D.3 Free-running generation — the decisive negative finding
+
+Free-run generation (96 origins × 128 scenarios, identical protocol; generation-time wick-context guard applied to both checkpoints after the root-caused NaN crash, see §D.4):
+
+| metric (M5 / M15) | actual | champion `21c86eb5` | 90-min `006ab5c3` |
+|---|---:|---:|---:|
+| gen cumulative-return std (24-step / 16-step) | 0.0039 / 0.0060 | 0.0036 / 0.0047 | **0.0113 / 0.0120** |
+| gen flat fraction | 0.306 / 0.190 | 0.249 / 0.162 | **0.072 / 0.068** |
+| gen close-range p50, USD (24h / 16h) | 21.99 / 29.93 | 21.93 / 26.51 | **92.59 / 89.14** |
+| energy score (mean, M5) | — | 48.2 | 78.2 |
+| invalid OHLC | 0 | 0 | 0 |
+
+The champion's generated path statistics are close to actuals; the 90-minute checkpoint **over-generates volatility by ~3×** and almost never generates flat candles. This is a volatility explosion under self-generated context: more NLL training sharpened one-step conditionals but made the sampled wick/range behaviour progressively less stable when fed its own outputs.
+
+### D.4 Numerical defect found and fixed (generation-time)
+
+The first free-run of the 90-min checkpoint crashed with NaN sampling probabilities. Root cause (isolated by stepwise rollout monitoring at origin 2026-03-20T21:20Z): a sampled hurdle-zero wick appends `u_model = log(1e-8) ≈ −18.4` to the generated context, but the real training data's minimum wick coordinate is −2.21 — the model has never seen such context. Fed this out-of-support row, the wick head's Gamma rate degenerates, the next sampled raw wick overflows `expm1` → `u_model = inf` → the following forward returns NaN logits → `multinomial` raises. Fix: `clamp_wick_context` (`scripts/directional_eval.py`) clamps the appended wick coordinates into the training support (±0.3 margin) at rollout time only — likelihood, density and sampler untouched; applied identically to every checkpoint; regression test `tests/test_wick_context_guard.py`. The champion's historical freerun never crashed, but for protocol fairness the champion was re-evaluated under the identical guard (§D.5).
+
+### D.5 Promotion verdict (§16)
+
+| criterion | verdict |
+|---|---|
+| 1. Better predictive scores on matched chronological folds | pass (NLL; folds ≥ probe on all 6) |
+| 2. Directional Brier skill beyond unconditional | pass (now statistically separated from the strongest probe on M5 **and** M15) |
+| 3. Beats strong statistical baselines | pass (teacher-forced) |
+| 4. No artificial class bias | pass (predicted class distribution moved *toward* actual) |
+| 5. No NLL/CRPS deterioration | pass |
+| 6. Calibration preserved | pass (coverage_90 within 0.002) |
+| 7. Realistic OHLC generation | **FAIL — 3× volatility explosion, flat fraction 0.07 vs 0.25 (champion) vs 0.31 actual** |
+| 8. Autoregressive stability | **FAIL (improved only via the context clamp; without it the rollout crashes with NaN)** |
+| 9. Robustness across M5/M15 | pass on one-step; fails jointly with #7/#8 |
+| 10. Not a single-seed/period artifact | pass on one-step (folds), single seed overall — noted |
+
+**Decision: the 90-minute checkpoint is NOT promoted despite its superior NLL and one-step directional skill. The historical champion `21c86eb5…` remains the project checkpoint.** A falsely-successful model would have been the more dangerous outcome; the generation explosion was only visible because autoregressive evaluation was run before promotion.
 
 ## E. Production-readiness assessment (§15)
 
